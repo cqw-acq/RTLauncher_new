@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { Camera, Copy, Check, X, Plus } from "lucide-react";
 import { useLaunchContext } from "@/components/launch/launch-provider";
+import { useInstancePath } from "@/hooks/use-instance-path";
 import { Button } from "@/components/ui/button";
 import { invoke } from "@tauri-apps/api/core";
 import { blobToBase64 } from "@/lib/file-utils";
@@ -15,6 +16,9 @@ interface ScreenshotFile {
 
 export default function GameSettingsScreenshots() {
   const { config, configLoaded } = useLaunchContext();
+  // 用和启动一致的目录判定：隔离实例读 versions/<name>，非隔离读 .minecraft 根目录
+  // (PR #106 cqw-acq 已有问题 3)
+  const { instanceDir } = useInstancePath();
   const [screenshots, setScreenshots] = useState<ScreenshotFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -22,10 +26,7 @@ export default function GameSettingsScreenshots() {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
 
-  const effectiveVersionDirName = config.loadName || config.versionName;
-  const screenshotsDir = config.minecraftPath && effectiveVersionDirName
-    ? `${config.minecraftPath}/versions/${effectiveVersionDirName}/screenshots`
-    : undefined;
+  const screenshotsDir = instanceDir ? `${instanceDir}/screenshots` : undefined;
 
   useEffect(() => {
     if (!configLoaded || !screenshotsDir) {

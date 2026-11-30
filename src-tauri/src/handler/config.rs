@@ -86,35 +86,31 @@ struct HMCLConfig {
     configurations: Option<serde_json::Value>,
 }
 
-/// 从 HMCL 配置文件中提取游戏目录
-fn detect_hmcl_minecraft_paths() -> Vec<String> {
-    let mut paths = Vec::new();
-
-    // 收集可能的 HMCL 配置文件位置
-    let mut config_files = Vec::new();
-
+/// HMCL 配置文件的候选位置（便携模式优先）
+fn hmcl_config_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
     // 便携模式：当前目录下的 .hmcl/hmcl.json
-    config_files.push(PathBuf::from(".hmcl").join("hmcl.json"));
+    files.push(PathBuf::from(".hmcl").join("hmcl.json"));
 
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            config_files.push(PathBuf::from(appdata).join(".hmcl").join("hmcl.json"));
+            files.push(PathBuf::from(appdata).join(".hmcl").join("hmcl.json"));
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            config_files.push(PathBuf::from(home.clone()).join(".config").join("hmcl").join("hmcl.json"));
-            config_files.push(PathBuf::from(home).join(".hmcl.json"));
+            files.push(PathBuf::from(home.clone()).join(".config").join("hmcl").join("hmcl.json"));
+            files.push(PathBuf::from(home).join(".hmcl.json"));
         }
     }
 
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            config_files.push(PathBuf::from(home)
+            files.push(PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
                 .join("hmcl")
@@ -122,7 +118,45 @@ fn detect_hmcl_minecraft_paths() -> Vec<String> {
         }
     }
 
-    for config_file in config_files {
+    files
+}
+
+/// 读取并解析 HMCL 配置
+fn read_hmcl_config(config_file: &Path) -> Option<HMCLConfig> {
+    let content = fs::read_to_string(config_file).ok()?;
+    serde_json::from_str::<HMCLConfig>(&content).ok()
+}
+
+/// 读取 HMCL 里某个版本配置的游戏目录。
+///
+/// HMCL 的版本隔离表现为该版本配置了独立的 `gameDir`（指向 `versions/<name>`），
+/// 没配置就是共享根目录 (PR #106 cqw-acq nit 3)。
+pub fn hmcl_instance_game_dir(version_name: &str) -> Option<String> {
+    for config_file in hmcl_config_files() {
+        let Some(config) = read_hmcl_config(&config_file) else {
+            continue;
+        };
+        let Some(instance) = config
+            .configurations
+            .as_ref()
+            .and_then(|configs: &serde_json::Value| configs.get(version_name))
+        else {
+            continue;
+        };
+        return instance
+            .get("gameDir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
+    None
+}
+
+/// 从 HMCL 配置文件中提取游戏目录
+fn detect_hmcl_minecraft_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+
+    for config_file in hmcl_config_files() {
         if !config_file.exists() {
             continue;
         }
