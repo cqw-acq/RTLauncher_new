@@ -9,6 +9,15 @@ import type { InstanceData } from "@/types";
 const ensuredInstanceDirs = new Set<string>();
 const pendingInstanceDirEnsures = new Map<string, Promise<void>>();
 
+let isolationRevision = 0;
+const isolationListeners = new Set<() => void>();
+
+/** 隔离标记变更后，通知所有已挂载的 useInstancePath 重新解析目录 */
+export function notifyIsolationChanged(): void {
+  isolationRevision += 1;
+  isolationListeners.forEach((listener) => listener());
+}
+
 function ensureInstanceDirs(instanceDir: string): Promise<void> {
   if (ensuredInstanceDirs.has(instanceDir)) {
     return Promise.resolve();
@@ -129,11 +138,24 @@ export function useInstancePath(): InstancePathInfo {
   // 避免两边各自按名字拼路径、指向不同目录 (PR #106 cqw-acq important 3)
   const [resolution, setResolution] = useState<Resolution | null>(null);
 
+  // 隔离标记变化后要重新解析，否则已挂载的页面会一直读旧目录
+  // (PR #106 CodeRabbit)
+  const [revision, setRevision] = useState(isolationRevision);
+
+  useEffect(() => {
+    const listener = () => setRevision(isolationRevision);
+    isolationListeners.add(listener);
+    return () => {
+      isolationListeners.delete(listener);
+    };
+  }, []);
+
   const resolveKey = [
     config.minecraftPath,
     config.versionName,
     config.loadType,
     config.loadName,
+    String(revision),
   ].join("|");
 
   // 只有输入完全匹配的解析结果才算数；解析完成前 instanceDir 保持 undefined，
@@ -163,6 +185,7 @@ export function useInstancePath(): InstancePathInfo {
     };
   }, [
     resolveKey,
+    revision,
     config.minecraftPath,
     config.versionName,
     config.loadType,
