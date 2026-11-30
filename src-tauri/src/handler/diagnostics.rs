@@ -1,4 +1,4 @@
-use crate::handler::mod_links::{self, InstalledModIndex, ModCandidateIdentity};
+use crate::handler::mod_links::{self, InstalledMatch, InstalledModIndex, ModCandidateIdentity};
 use crate::handler::mod_parser::ModInfo;
 use crate::handler::mod_parser::parse_mods_in_dir;
 use crate::http_client::{get_with_retry, modrinth_client, curseforge_client, global_semaphore, shared_client, RetryConfig};
@@ -697,7 +697,7 @@ pub fn check_mod_installed(instance_dir: String, mod_id: String) -> Result<bool,
 
 enum InstallOutcome {
     Installed { path: String, file_name: String },
-    AlreadyInstalled(String),
+    AlreadyInstalled(InstalledMatch),
     Failed(String),
 }
 
@@ -732,8 +732,8 @@ async fn install_mod_candidate(
     result: &ModSearchResult,
 ) -> InstallOutcome {
     let identity = candidate_identity(result);
-    if let Some(reason) = index.find(&identity) {
-        return InstallOutcome::AlreadyInstalled(reason);
+    if let Some(found) = index.find(&identity) {
+        return InstallOutcome::AlreadyInstalled(found);
     }
     let Some(url) = result.download_url.as_deref() else {
         return InstallOutcome::Failed("缺少下载地址".to_string());
@@ -761,17 +761,14 @@ async fn install_mod_candidate(
     .await
     .unwrap_or_default();
     let downloaded = ModCandidateIdentity {
+        modrinth_project_id: identity.modrinth_project_id.clone(),
+        names: mod_ids.clone(),
         sha1: sha1.iter().cloned().collect(),
-        ..Default::default()
+        file_name: None,
     };
-    let duplicate = index.find(&downloaded).or_else(|| {
-        index
-            .conflicting_mod_id(&mod_ids)
-            .map(|mod_id| format!("已安装 mod id 为 {} 的模组", mod_id))
-    });
-    if let Some(reason) = duplicate {
+    if let Some(found) = index.find(&downloaded) {
         let _ = std::fs::remove_file(&temp_path);
-        return InstallOutcome::AlreadyInstalled(reason);
+        return InstallOutcome::AlreadyInstalled(found);
     }
     if let Err(error) = std::fs::rename(&temp_path, &final_path) {
         let _ = std::fs::remove_file(&temp_path);
@@ -816,8 +813,8 @@ pub async fn auto_download_missing_dependency(
         names: vec![mod_id.clone()],
         ..Default::default()
     };
-    if let Some(reason) = index.find(&requested) {
-        return Ok(already_installed_result(&mod_id, &mod_id, &reason));
+    if let Some(found) = index.find(&requested) {
+        return Ok(already_installed_result(&mod_id, &mod_id, &found.reason));
     }
 
     let (modrinth_result, curseforge_result) = search_mod_both_sources(&mod_id, &mc_version, &loader).await;
@@ -834,8 +831,8 @@ pub async fn auto_download_missing_dependency(
                     file_path: Some(path),
                 });
             }
-            InstallOutcome::AlreadyInstalled(reason) => {
-                return Ok(already_installed_result(&mod_id, &search_result.title, &reason));
+            InstallOutcome::AlreadyInstalled(found) => {
+                return Ok(already_installed_result(&mod_id, &search_result.title, &found.reason));
             }
             InstallOutcome::Failed(error) => {
                 eprintln!("从 {} 下载 {} 失败: {}", search_result.source, mod_id, error);
@@ -1259,8 +1256,8 @@ pub async fn auto_download_with_dependencies(
         }
         processed += 1;
 
-        if let Some(reason) = index.find(&target.identity()) {
-            results.push(already_installed_result(&target.query, &target.query, &reason));
+        if let Some(found) = index.find(&target.identity()) {
+            results.push(already_installed_result(&target.query, &target.query, &found.reason));
             continue;
         }
 
@@ -1290,11 +1287,11 @@ pub async fn auto_download_with_dependencies(
                     handled = true;
                     break;
                 }
-                InstallOutcome::AlreadyInstalled(reason) => {
+                InstallOutcome::AlreadyInstalled(found) => {
                     results.push(already_installed_result(
                         &target.query,
                         &candidate.search_result.title,
-                        &reason,
+                        &found.reason,
                     ));
                     handled = true;
                     break;
@@ -1936,7 +1933,7 @@ mod dependency_install_tests {
         // the temporary file is discarded instead of becoming a duplicate.
         let mirror = search_result("sodium-mirror", format!("{}/sodium-beta.jar", base), "sodium-mirror.jar");
         match install_mod_candidate(&mods_dir, &mut index, &mirror).await {
-            InstallOutcome::AlreadyInstalled(reason) => assert!(reason.contains("sodium"), "{}", reason),
+            InstallOutcome::AlreadyInstalled(found) => assert!(found.reason.contains("sodium"), "{}", found.reason),
             InstallOutcome::Installed { .. } => panic!("duplicate sodium was installed"),
             InstallOutcome::Failed(error) => panic!("unexpected failure: {}", error),
         }
