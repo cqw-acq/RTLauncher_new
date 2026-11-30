@@ -1659,10 +1659,19 @@ pub async fn export_launch_report(
     account_type: String,
     report_json: String,
     console_logs: String,
+    load_type: Option<String>,
+    load_name: Option<String>,
 ) -> Result<String, String> {
-    let mc_path = PathBuf::from(&minecraft_path);
+    // 用和启动一致的版本隔离判定，否则隔离实例的日志/崩溃报告根本导不出来
+    // (PR #106 cqw-acq 已有问题 3)
+    let game_dir = crate::handler::launcher::resolve_game_directory_for(
+        &minecraft_path,
+        &version_name,
+        load_type.as_deref().unwrap_or("0"),
+        load_name.as_deref().unwrap_or(""),
+    );
 
-    let export_dir = mc_path.join("crash-reports");
+    let export_dir = game_dir.join("crash-reports");
     std::fs::create_dir_all(&export_dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
 
     let timestamp = format_timestamp();
@@ -1694,7 +1703,7 @@ pub async fn export_launch_report(
     zip.write_all(params_content.as_bytes())
         .map_err(|e| format!("写入launch_parameters.txt失败: {}", e))?;
 
-    let logs_dir = mc_path.join("logs");
+    let logs_dir = game_dir.join("logs");
     let latest_log = logs_dir.join("latest.log");
     if latest_log.exists() {
         if let Ok(log_content) = std::fs::read_to_string(&latest_log) {

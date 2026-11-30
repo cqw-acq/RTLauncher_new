@@ -86,35 +86,31 @@ struct HMCLConfig {
     configurations: Option<serde_json::Value>,
 }
 
-/// 从 HMCL 配置文件中提取游戏目录
-fn detect_hmcl_minecraft_paths() -> Vec<String> {
-    let mut paths = Vec::new();
-
-    // 收集可能的 HMCL 配置文件位置
-    let mut config_files = Vec::new();
-
+/// HMCL 配置文件的候选位置（便携模式优先）
+fn hmcl_config_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
     // 便携模式：当前目录下的 .hmcl/hmcl.json
-    config_files.push(PathBuf::from(".hmcl").join("hmcl.json"));
+    files.push(PathBuf::from(".hmcl").join("hmcl.json"));
 
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            config_files.push(PathBuf::from(appdata).join(".hmcl").join("hmcl.json"));
+            files.push(PathBuf::from(appdata).join(".hmcl").join("hmcl.json"));
         }
     }
 
     #[cfg(target_os = "linux")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            config_files.push(PathBuf::from(home.clone()).join(".config").join("hmcl").join("hmcl.json"));
-            config_files.push(PathBuf::from(home).join(".hmcl.json"));
+            files.push(PathBuf::from(home.clone()).join(".config").join("hmcl").join("hmcl.json"));
+            files.push(PathBuf::from(home).join(".hmcl.json"));
         }
     }
 
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            config_files.push(PathBuf::from(home)
+            files.push(PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
                 .join("hmcl")
@@ -122,7 +118,14 @@ fn detect_hmcl_minecraft_paths() -> Vec<String> {
         }
     }
 
-    for config_file in config_files {
+    files
+}
+
+/// 从 HMCL 配置文件中提取游戏目录
+fn detect_hmcl_minecraft_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+
+    for config_file in hmcl_config_files() {
         if !config_file.exists() {
             continue;
         }
