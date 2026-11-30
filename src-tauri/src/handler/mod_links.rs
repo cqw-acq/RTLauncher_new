@@ -382,8 +382,20 @@ pub async fn get_modrinth_project(slug: String) -> Result<String, String> {
 }
 
 const MAX_AUTO_RESOLVED_DEPENDENCIES: usize = 32;
+/// Upper bound on references a dependency walk looks at, including installed
+/// mods whose own requirements are only checked.
+const MAX_DEPENDENCY_WALK_STEPS: usize = 256;
+const MODRINTH_API_BASE: &str = "https://api.modrinth.com";
+const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com";
+/// CurseForge caps `pageSize` at 50. Together with the `gameVersion` filter a few
+/// pages cover every file a project published for one Minecraft version.
+const CURSEFORGE_FILES_PAGE_SIZE: usize = 50;
+const CURSEFORGE_MAX_FILE_PAGES: usize = 8;
+/// Loader keywords in match order: `neoforge` must be tested before `forge`,
+/// which it contains.
+const KNOWN_MOD_LOADERS: [&str; 6] = ["neoforge", "fabric", "quilt", "liteloader", "ornithe", "forge"];
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedModDependency {
     pub project_id: String,
@@ -396,15 +408,99 @@ fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
     value.get(key).and_then(|field| field.as_str()).map(str::to_owned)
 }
 
-fn primary_modrinth_file_url(version: &serde_json::Value) -> Option<String> {
+/// Maps a loader name from the UI, an instance or a folder name to the loader
+/// tag used by Modrinth and CurseForge. `None` means the loader is unknown
+/// (vanilla, "universal", or a name without any loader keyword).
+pub(crate) fn canonical_mod_loader(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    KNOWN_MOD_LOADERS.iter().copied().find(|loader| lower.contains(loader))
+}
+
+/// Loaders whose builds an instance of `mod_loader` can run, best first.
+/// Quilt runs Fabric mods, so a Quilt instance falls back to Fabric builds when
+/// a dependency has no Quilt build; a Fabric instance never takes Quilt-only
+/// builds. An unknown loader accepts nothing.
+pub(crate) fn accepted_mod_loaders(mod_loader: &str) -> Vec<&'static str> {
+    match canonical_mod_loader(mod_loader) {
+        Some("quilt") => vec!["quilt", "fabric"],
+        Some(loader) => vec![loader],
+        None => Vec::new(),
+    }
+}
+
+/// Position in `accepted` of the first loader listed in `available`
+/// (0 = preferred loader), or `None` when none of them is listed.
+fn loader_preference(accepted: &[&str], available: &[&str]) -> Option<usize> {
+    accepted.iter().position(|loader| {
+        available
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(loader))
+    })
+}
+
+/// Sort key of a compatible dependency candidate (a Modrinth version or a
+/// CurseForge file).
+#[derive(Debug, Clone, Copy)]
+struct DependencyCandidateRank<'a> {
+    /// 0 release, 1 beta, 2 alpha.
+    channel: u8,
+    /// Position of the candidate's loader in `accepted_mod_loaders`: 0 for the
+    /// instance's own loader, 1 for the Fabric fallback of a Quilt instance.
+    loader: usize,
+    /// RFC 3339 publish date; compares chronologically as a string.
+    published: &'a str,
+}
+
+/// The one ordering used for every dependency candidate, on the download page
+/// and in launch diagnostics alike: release before beta before alpha; within a
+/// channel a build for the instance's own loader before the Fabric fallback of a
+/// Quilt instance (a Fabric release beats a Quilt beta, a Quilt release beats a
+/// Fabric release); then the newest. `Less` means `left` is preferred.
+fn compare_dependency_candidates(
+    left: &DependencyCandidateRank,
+    right: &DependencyCandidateRank,
+) -> std::cmp::Ordering {
+    left.channel
+        .cmp(&right.channel)
+        .then_with(|| left.loader.cmp(&right.loader))
+        .then_with(|| right.published.cmp(left.published))
+}
+
+pub(crate) fn primary_modrinth_file(version: &serde_json::Value) -> Option<&serde_json::Value> {
     let files = version.get("files")?.as_array()?;
     files
         .iter()
         .find(|file| file.get("primary").and_then(|primary| primary.as_bool()).unwrap_or(false))
-        .or_else(|| files.first())?
+        .or_else(|| files.first())
+}
+
+pub(crate) fn primary_modrinth_file_url(version: &serde_json::Value) -> Option<String> {
+    primary_modrinth_file(version)?
         .get("url")?
         .as_str()
         .map(str::to_owned)
+}
+
+fn primary_modrinth_file_name(version: &serde_json::Value) -> Option<String> {
+    primary_modrinth_file(version)?
+        .get("filename")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// SHA-1 of every file of a Modrinth version, lower-cased.
+pub(crate) fn modrinth_file_sha1s(version: &serde_json::Value) -> Vec<String> {
+    version
+        .get("files")
+        .and_then(|files| files.as_array())
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file.get("hashes")?.get("sha1")?.as_str())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn required_modrinth_dependencies(version: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -426,37 +522,82 @@ fn required_modrinth_dependencies(version: &serde_json::Value) -> Vec<serde_json
         .unwrap_or_default()
 }
 
+/// How well a Modrinth version's loader fits the instance: `None` unless it
+/// lists the exact Minecraft version and a loader the instance can run (see
+/// `accepted_mod_loaders`); otherwise 0 for the instance's own loader and 1 for
+/// the Fabric fallback of a Quilt instance, which only matters between
+/// candidates of the same channel (`compare_dependency_candidates`). An unknown loader matches nothing:
+/// guessing one would install a jar the instance cannot load.
+fn modrinth_loader_rank(
+    version: &serde_json::Value,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Option<usize> {
+    let mc_version = mc_version.trim();
+    let supports_game_version = !mc_version.is_empty()
+        && version
+            .get("game_versions")
+            .and_then(|versions| versions.as_array())
+            .map(|versions| versions.iter().any(|version| version.as_str() == Some(mc_version)))
+            .unwrap_or(false);
+    if !supports_game_version {
+        return None;
+    }
+
+    let loaders: Vec<&str> = version
+        .get("loaders")
+        .and_then(|loaders| loaders.as_array())?
+        .iter()
+        .filter_map(|loader| loader.as_str())
+        .collect();
+    loader_preference(&accepted_mod_loaders(mod_loader), &loaders)
+}
+
 fn version_is_compatible(
     version: &serde_json::Value,
     mc_version: &str,
     mod_loader: &str,
 ) -> bool {
-    let supports_game_version = version
-        .get("game_versions")
-        .and_then(|versions| versions.as_array())
-        .map(|versions| versions.iter().any(|version| version.as_str() == Some(mc_version)))
-        .unwrap_or(false);
-    if !supports_game_version {
-        return false;
-    }
+    modrinth_loader_rank(version, mc_version, mod_loader).is_some()
+}
 
-    let normalized_loader = mod_loader.trim().to_ascii_lowercase();
-    if normalized_loader.is_empty() || normalized_loader == "universal" || normalized_loader == "vanilla" {
-        return true;
+fn modrinth_channel_rank(version: &serde_json::Value) -> u8 {
+    match version.get("version_type").and_then(|kind| kind.as_str()) {
+        Some("release") => 0,
+        Some("beta") => 1,
+        Some("alpha") => 2,
+        _ => 3,
     }
+}
 
-    version
-        .get("loaders")
-        .and_then(|loaders| loaders.as_array())
-        .map(|loaders| {
-            loaders.iter().any(|loader| {
-                loader
-                    .as_str()
-                    .map(|loader| loader.eq_ignore_ascii_case(&normalized_loader))
-                    .unwrap_or(false)
-            })
+/// Chooses the version to install for a dependency among versions that match
+/// the Minecraft version and loader, ordered by `compare_dependency_candidates`;
+/// API order breaks remaining ties.
+pub(crate) fn select_modrinth_version<'a>(
+    versions: &'a [serde_json::Value],
+    mc_version: &str,
+    mod_loader: &str,
+) -> Option<&'a serde_json::Value> {
+    versions
+        .iter()
+        .filter(|version| primary_modrinth_file_url(version).is_some())
+        .filter_map(|version| {
+            let loader = modrinth_loader_rank(version, mc_version, mod_loader)?;
+            let rank = DependencyCandidateRank {
+                channel: modrinth_channel_rank(version),
+                loader,
+                published: version
+                    .get("date_published")
+                    .and_then(|date| date.as_str())
+                    .unwrap_or(""),
+            };
+            Some((rank, version))
         })
-        .unwrap_or(false)
+        .enumerate()
+        .min_by(|(left_index, (left, _)), (right_index, (right, _))| {
+            compare_dependency_candidates(left, right).then_with(|| left_index.cmp(right_index))
+        })
+        .map(|(_, (_, version))| version)
 }
 
 async fn get_modrinth_json(
@@ -478,7 +619,50 @@ async fn get_modrinth_json(
         .map_err(|error| format!("Failed to parse Modrinth response: {}", error))
 }
 
-async fn get_modrinth_project_identity(
+/// Versions of a Modrinth project, narrowed server-side to the Minecraft
+/// version and loader. `select_modrinth_version` re-checks both locally.
+pub(crate) async fn fetch_modrinth_project_versions(
+    client: &reqwest::Client,
+    project: &str,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    fetch_modrinth_project_versions_at(client, MODRINTH_API_BASE, project, mc_version, mod_loader).await
+}
+
+async fn fetch_modrinth_project_versions_at(
+    client: &reqwest::Client,
+    api_base: &str,
+    project: &str,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut params = Vec::new();
+    let mc_version = mc_version.trim();
+    if !mc_version.is_empty() {
+        params.push(format!(
+            "game_versions={}",
+            urlencoding(&serde_json::json!([mc_version]).to_string()),
+        ));
+    }
+    let loaders = accepted_mod_loaders(mod_loader);
+    if !loaders.is_empty() {
+        // Modrinth matches versions listing any of these loaders.
+        params.push(format!(
+            "loaders={}",
+            urlencoding(&serde_json::json!(loaders).to_string()),
+        ));
+    }
+    let mut url = format!("{}/v2/project/{}/version", api_base, urlencoding(project));
+    if !params.is_empty() {
+        url.push('?');
+        url.push_str(&params.join("&"));
+    }
+    let versions = get_modrinth_json(client, &url).await?;
+    Ok(versions.as_array().cloned().unwrap_or_default())
+}
+
+pub(crate) async fn get_modrinth_project_identity(
     client: &reqwest::Client,
     project_id: &str,
 ) -> (String, String) {
@@ -492,47 +676,948 @@ async fn get_modrinth_project_identity(
     (slug, name)
 }
 
-async fn resolve_modrinth_dependency_version(
+/// The Modrinth version to install for a dependency. A pinned `version_id` is
+/// used when it fits this Minecraft version and loader; otherwise (or when it
+/// cannot be fetched) the best version of the project is chosen with
+/// `select_modrinth_version`. Shared by the download page and diagnostics.
+pub(crate) async fn resolve_modrinth_dependency_version(
     client: &reqwest::Client,
-    dependency: &serde_json::Value,
+    project_id: Option<&str>,
+    version_id: Option<&str>,
     mc_version: &str,
     mod_loader: &str,
 ) -> Result<Option<serde_json::Value>, String> {
-    if let Some(version_id) = json_string(dependency, "version_id") {
-        let url = format!("https://api.modrinth.com/v2/version/{}", urlencoding(&version_id));
-        return get_modrinth_json(client, &url).await.map(Some);
-    }
+    resolve_modrinth_dependency_version_at(client, MODRINTH_API_BASE, project_id, version_id, mc_version, mod_loader)
+        .await
+}
 
-    let Some(project_id) = json_string(dependency, "project_id") else {
-        return Ok(None);
-    };
-    let url = format!(
-        "https://api.modrinth.com/v2/project/{}/version",
-        urlencoding(&project_id),
-    );
-    let versions_json = get_modrinth_json(client, &url).await?;
-    let versions = match versions_json.as_array() {
-        Some(versions) => versions,
-        None => return Ok(None),
-    };
+async fn resolve_modrinth_dependency_version_at(
+    client: &reqwest::Client,
+    api_base: &str,
+    project_id: Option<&str>,
+    version_id: Option<&str>,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let mut project_id = project_id.map(str::to_owned).filter(|id| !id.is_empty());
 
-    for preferred_release in [true, false] {
-        if let Some(version) = versions.iter().find(|version| {
-            version_is_compatible(version, mc_version, mod_loader)
-                && primary_modrinth_file_url(version).is_some()
-                && (!preferred_release
-                    || version.get("version_type").and_then(|kind| kind.as_str()) == Some("release"))
-        }) {
-            return Ok(Some(version.clone()));
+    if let Some(version_id) = version_id.filter(|id| !id.is_empty()) {
+        let url = format!("{}/v2/version/{}", api_base, urlencoding(version_id));
+        match get_modrinth_json(client, &url).await {
+            Ok(version)
+                if version_is_compatible(&version, mc_version, mod_loader)
+                    && primary_modrinth_file_url(&version).is_some() =>
+            {
+                return Ok(Some(version));
+            }
+            Ok(version) => {
+                println!(
+                    "[ModDeps] 前置固定版本 {} 不兼容 {} / {}，改为按项目选择版本",
+                    version_id, mc_version, mod_loader
+                );
+                if project_id.is_none() {
+                    project_id = json_string(&version, "project_id");
+                }
+            }
+            Err(error) if project_id.is_none() => return Err(error),
+            Err(error) => eprintln!("[ModDeps] 获取前置固定版本 {} 失败: {}", version_id, error),
         }
     }
-    Ok(None)
+
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let versions =
+        fetch_modrinth_project_versions_at(client, api_base, &project_id, mc_version, mod_loader).await?;
+    Ok(select_modrinth_version(&versions, mc_version, mod_loader).cloned())
+}
+
+// ---------------------------------------------------------------------------
+// Installed-mod detection
+// ---------------------------------------------------------------------------
+
+/// Loose identity key for mod ids and project slugs: `sodium-extra`,
+/// `sodium_extra` and `Sodium Extra` all become `sodiumextra`.
+pub(crate) fn normalize_mod_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// What a mods directory already contains. Used to avoid installing a second
+/// copy of a mod while completing required dependencies: Fabric tolerates
+/// duplicates, Forge and NeoForge refuse to start.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct InstalledModIndex {
+    entries: Vec<InstalledModEntry>,
+}
+
+/// One installed jar, or a candidate recorded earlier in the same run.
+#[derive(Debug, Default, Clone)]
+struct InstalledModEntry {
+    /// Lower-cased file name.
+    file_name: Option<String>,
+    /// Lower-cased SHA-1 of the file (of every file, for a recorded candidate).
+    sha1: HashSet<String>,
+    /// Mod ids and `provides` aliases the jar declares, plus its project slug,
+    /// lower-cased. Such a name counts as installed outright.
+    exact_names: HashSet<String>,
+    /// The same names through `normalize_mod_key`, for loose matches.
+    loose_names: HashSet<String>,
+    modrinth_project_id: Option<String>,
+    /// The Modrinth version of this exact file (looked up by SHA-1), if known.
+    modrinth_version: Option<serde_json::Value>,
+}
+
+impl InstalledModEntry {
+    fn add_names(&mut self, names: &[String]) {
+        for name in names {
+            let exact = name.trim().to_ascii_lowercase();
+            if exact.is_empty() {
+                continue;
+            }
+            let loose = normalize_mod_key(&exact);
+            self.exact_names.insert(exact);
+            if !loose.is_empty() {
+                self.loose_names.insert(loose);
+            }
+        }
+    }
+
+}
+
+/// How a dependency candidate identifies itself before it is installed.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ModCandidateIdentity {
+    pub modrinth_project_id: Option<String>,
+    /// Project slugs or mod ids naming the candidate.
+    pub names: Vec<String>,
+    pub sha1: Vec<String>,
+    pub file_name: Option<String>,
+}
+
+/// An installed mod that satisfies a candidate.
+#[derive(Debug, Clone)]
+pub(crate) struct InstalledMatch {
+    /// Why the candidate counts as installed, for logs and results.
+    pub reason: String,
+    /// Modrinth versions of the installed files (one per copy, for example in
+    /// the download cache and in the instance). Their own required dependencies
+    /// still have to be present. Empty when the files are not known to Modrinth:
+    /// the requirements of another version are never used in their place.
+    pub modrinth_versions: Vec<serde_json::Value>,
+}
+
+impl InstalledMatch {
+    /// A match without a known version, e.g. a file outside the index.
+    pub(crate) fn unidentified(reason: String) -> Self {
+        Self { reason, modrinth_versions: Vec::new() }
+    }
+
+    /// Required dependencies of the installed versions, as Modrinth dependency
+    /// objects.
+    pub(crate) fn required_dependencies(&self) -> Vec<serde_json::Value> {
+        self.modrinth_versions
+            .iter()
+            .flat_map(required_modrinth_dependencies)
+            .collect()
+    }
+}
+
+impl InstalledModIndex {
+    /// Indexes every `.jar` in `dir`: file name, SHA-1 and declared mod ids.
+    /// Disabled jars (`*.jar.disabled`) are not loaded and are ignored.
+    pub(crate) fn scan(dir: &Path) -> Self {
+        Self::scan_jars(dir, &HashSet::new())
+    }
+
+    /// Like `scan`, skipping jars whose lower-cased file name is in `known`:
+    /// with `file_names` of an earlier scan, only jars that appeared since.
+    pub(crate) fn scan_jars(dir: &Path, known: &HashSet<String>) -> Self {
+        use rayon::prelude::*;
+
+        let mut index = Self::default();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return index;
+        };
+        let jars: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .map(|extension| extension.eq_ignore_ascii_case("jar"))
+                        .unwrap_or(false)
+                    && path
+                        .file_name()
+                        .map(|name| !known.contains(&name.to_string_lossy().to_ascii_lowercase()))
+                        .unwrap_or(false)
+            })
+            .collect();
+        let scanned: Vec<(String, Option<String>, Vec<String>)> = jars
+            .par_iter()
+            .map(|path| {
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                (file_name, file_sha1(path), jar_mod_ids(path))
+            })
+            .collect();
+        for (file_name, sha1, mod_ids) in scanned {
+            index.add_jar(&file_name, sha1.as_deref(), &mod_ids);
+        }
+        index
+    }
+
+    /// Indexes several directories as one: a mod present in any of them counts
+    /// as installed. Missing directories are skipped.
+    pub(crate) fn scan_all(dirs: &[PathBuf]) -> Self {
+        let mut index = Self::default();
+        for dir in dirs {
+            index.merge(Self::scan(dir));
+        }
+        index
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+    }
+
+    pub(crate) fn file_names(&self) -> HashSet<String> {
+        self.entries.iter().filter_map(|entry| entry.file_name.clone()).collect()
+    }
+
+    pub(crate) fn add_jar(&mut self, file_name: &str, sha1: Option<&str>, mod_ids: &[String]) {
+        let mut entry = InstalledModEntry {
+            file_name: Some(file_name.to_ascii_lowercase()).filter(|name| !name.is_empty()),
+            sha1: sha1.map(str::to_ascii_lowercase).into_iter().collect(),
+            ..Default::default()
+        };
+        entry.add_names(mod_ids);
+        self.entries.push(entry);
+    }
+
+    /// Attaches the result of Modrinth `POST /v2/version_files` (versions keyed
+    /// by SHA-1) to the indexed files. Returns the Modrinth projects found.
+    pub(crate) fn apply_modrinth_versions(&mut self, versions_by_hash: &serde_json::Value) -> Vec<String> {
+        let mut project_ids = Vec::new();
+        let Some(versions) = versions_by_hash.as_object() else {
+            return project_ids;
+        };
+        for (hash, version) in versions {
+            let hash = hash.to_ascii_lowercase();
+            let project_id = json_string(version, "project_id");
+            if let Some(project_id) = &project_id {
+                if !project_ids.contains(project_id) {
+                    project_ids.push(project_id.clone());
+                }
+            }
+            for entry in self.entries.iter_mut().filter(|entry| entry.sha1.contains(&hash)) {
+                entry.modrinth_project_id = project_id.clone();
+                entry.modrinth_version = Some(version.clone());
+            }
+        }
+        project_ids
+    }
+
+    /// Adds the slug of a Modrinth project to the files belonging to it.
+    pub(crate) fn apply_modrinth_slug(&mut self, project_id: &str, slug: &str) {
+        for entry in self
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.modrinth_project_id.as_deref() == Some(project_id))
+        {
+            entry.add_names(&[slug.to_string()]);
+        }
+    }
+
+    pub(crate) fn sha1_hashes(&self) -> Vec<String> {
+        let mut hashes: Vec<String> = self.entries.iter().flat_map(|entry| entry.sha1.iter().cloned()).collect();
+        hashes.sort();
+        hashes.dedup();
+        hashes
+    }
+
+    /// Describes the match with `entry`, including every other copy of the same
+    /// Modrinth project.
+    fn installed_match(&self, entry: &InstalledModEntry, reason: String) -> InstalledMatch {
+        let modrinth_versions = match &entry.modrinth_project_id {
+            Some(project_id) => self
+                .entries
+                .iter()
+                .filter(|other| other.modrinth_project_id.as_ref() == Some(project_id))
+                .filter_map(|other| other.modrinth_version.clone())
+                .collect(),
+            None => entry.modrinth_version.iter().cloned().collect(),
+        };
+        InstalledMatch { reason, modrinth_versions }
+    }
+
+    /// The installed mod `candidate` duplicates, or `None` when it is new.
+    ///
+    /// Checked in order: same file hash; same Modrinth project; a name equal to
+    /// a declared mod id, `provides` alias or slug; a name equal after
+    /// `normalize_mod_key` (`example_lib` vs `examplelib`), unless both sides
+    /// have a known Modrinth project and the projects differ; same file name.
+    pub(crate) fn find(&self, candidate: &ModCandidateIdentity) -> Option<InstalledMatch> {
+        for hash in &candidate.sha1 {
+            let hash = hash.to_ascii_lowercase();
+            if let Some(entry) = self.entries.iter().find(|entry| entry.sha1.contains(&hash)) {
+                let short: String = hash.chars().take(12).collect();
+                return Some(self.installed_match(entry, format!("相同文件已存在 (sha1 {})", short)));
+            }
+        }
+        if let Some(project_id) = &candidate.modrinth_project_id {
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.modrinth_project_id.as_ref() == Some(project_id))
+            {
+                return Some(self.installed_match(entry, format!("Modrinth 项目 {} 已安装", project_id)));
+            }
+        }
+        for name in &candidate.names {
+            let exact = name.trim().to_ascii_lowercase();
+            if exact.is_empty() {
+                continue;
+            }
+            if let Some(entry) = self.entries.iter().find(|entry| entry.exact_names.contains(&exact)) {
+                return Some(self.installed_match(entry, format!("已安装 mod id 为 {} 的模组", name)));
+            }
+        }
+        for name in &candidate.names {
+            let loose = normalize_mod_key(name);
+            if loose.is_empty() {
+                continue;
+            }
+            let different_project = |entry: &InstalledModEntry| match (
+                candidate.modrinth_project_id.as_ref(),
+                entry.modrinth_project_id.as_ref(),
+            ) {
+                (Some(wanted), Some(installed)) => wanted != installed,
+                _ => false,
+            };
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.loose_names.contains(&loose) && !different_project(entry))
+            {
+                return Some(self.installed_match(entry, format!("已安装名称相近的模组 {}", name)));
+            }
+        }
+        if let Some(file_name) = &candidate.file_name {
+            let lower = file_name.to_ascii_lowercase();
+            if let Some(entry) = self.entries.iter().find(|entry| entry.file_name.as_deref() == Some(lower.as_str())) {
+                return Some(self.installed_match(entry, format!("同名文件已存在: {}", file_name)));
+            }
+        }
+        None
+    }
+
+    /// Whether any indexed mod declares `name`, exactly or loosely.
+    pub(crate) fn has_mod_key(&self, name: &str) -> bool {
+        let exact = name.trim().to_ascii_lowercase();
+        let loose = normalize_mod_key(name);
+        !exact.is_empty()
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.exact_names.contains(&exact) || (!loose.is_empty() && entry.loose_names.contains(&loose)))
+    }
+
+    /// Records a candidate chosen for installation so that later candidates in
+    /// the same run are deduplicated against it.
+    pub(crate) fn record(&mut self, candidate: &ModCandidateIdentity) {
+        let mut entry = InstalledModEntry {
+            file_name: candidate.file_name.as_ref().map(|name| name.to_ascii_lowercase()),
+            sha1: candidate.sha1.iter().map(|hash| hash.to_ascii_lowercase()).collect(),
+            modrinth_project_id: candidate.modrinth_project_id.clone(),
+            ..Default::default()
+        };
+        entry.add_names(&candidate.names);
+        self.entries.push(entry);
+    }
+}
+
+pub(crate) fn file_sha1(path: &Path) -> Option<String> {
+    use sha1::{Digest, Sha1};
+    use std::io::Read;
+
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha1::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Mod ids a jar declares. The primary id comes from `mod_parser`
+/// (fabric.mod.json, mods.toml, neoforge.mods.toml, mcmod.info); on top of that
+/// this reads what `mod_parser` skips but duplicate detection needs:
+/// quilt.mod.json, Fabric/Quilt `provides` and every `[[mods]]` entry.
+pub(crate) fn jar_mod_ids(path: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(info) = crate::handler::mod_parser::parse_mod_file(path) {
+        ids.push(info.mod_id);
+    }
+    if let Ok(file) = File::open(path) {
+        if let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) {
+            if let Some(content) = read_zip_text(&mut archive, "fabric.mod.json") {
+                ids.extend(fabric_mod_json_ids(&content));
+            }
+            if let Some(content) = read_zip_text(&mut archive, "quilt.mod.json") {
+                ids.extend(quilt_mod_json_ids(&content));
+            }
+            for entry in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+                if let Some(content) = read_zip_text(&mut archive, entry) {
+                    ids.extend(mods_toml_mod_ids(&content));
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    ids.retain(|id| !id.trim().is_empty() && seen.insert(id.trim().to_ascii_lowercase()));
+    ids
+}
+
+fn read_zip_text<R: std::io::Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Option<String> {
+    let mut entry = archive.by_name(name).ok()?;
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut entry, &mut content).ok()?;
+    Some(content)
+}
+
+fn fabric_mod_json_ids(content: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(content.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = json_string(&json, "id").into_iter().collect();
+    if let Some(provides) = json.get("provides").and_then(|provides| provides.as_array()) {
+        ids.extend(provides.iter().filter_map(|id| id.as_str()).map(str::to_owned));
+    }
+    ids
+}
+
+fn quilt_mod_json_ids(content: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(content.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let Some(loader) = json.get("quilt_loader") else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = json_string(loader, "id").into_iter().collect();
+    if let Some(provides) = loader.get("provides").and_then(|provides| provides.as_array()) {
+        ids.extend(provides.iter().filter_map(|provided| {
+            provided
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| json_string(provided, "id"))
+        }));
+    }
+    ids
+}
+
+/// `content` without the text of TOML multi-line strings (`"""` and `'''`), so
+/// that a line scan does not mistake a description for tables and keys. Comments
+/// and single-line strings are kept and never open a multi-line string.
+fn strip_toml_multiline_strings(content: &str) -> String {
+    let mut output = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut in_comment = false;
+    // Quote of the single-line string being read, if any.
+    let mut in_string: Option<char> = None;
+    while let Some(current) = rest.chars().next() {
+        if current == '\n' {
+            in_comment = false;
+            in_string = None;
+        } else if !in_comment {
+            match in_string {
+                Some('"') if current == '\\' => {
+                    // Keep the escaped character from closing the string.
+                    let escaped = rest[1..].chars().next().filter(|next| *next != '\n');
+                    let end = 1 + escaped.map(char::len_utf8).unwrap_or(0);
+                    output.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                    continue;
+                }
+                Some(quote) if current == quote => in_string = None,
+                Some(_) => {}
+                None if current == '#' => in_comment = true,
+                None if current == '"' || current == '\'' => {
+                    let delimiter = if current == '"' { "\"\"\"" } else { "'''" };
+                    if let Some(body) = rest.strip_prefix(delimiter) {
+                        rest = skip_toml_multiline_body(body, current);
+                        continue;
+                    }
+                    in_string = Some(current);
+                }
+                None => {}
+            }
+        }
+        output.push(current);
+        rest = &rest[current.len_utf8()..];
+    }
+    output
+}
+
+/// What follows a multi-line string, given its text after the opening quotes.
+/// Empty when the string is never closed.
+fn skip_toml_multiline_body(body: &str, quote: char) -> &str {
+    let mut quotes = 0;
+    let mut escaped = false;
+    for (index, current) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            quotes = 0;
+            continue;
+        }
+        if current == quote {
+            quotes += 1;
+            continue;
+        }
+        // Up to two quotes may directly precede the closing three.
+        if quotes >= 3 {
+            return &body[index..];
+        }
+        quotes = 0;
+        escaped = quote == '"' && current == '\\';
+    }
+    ""
+}
+
+/// `modId` of every `[[mods]]` table. `modId` keys inside `[[dependencies.*]]`
+/// name required mods, not this jar, and are ignored.
+fn mods_toml_mod_ids(content: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut in_mods_table = false;
+    for raw_line in strip_toml_multiline_strings(content).lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            let header: String = line
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            in_mods_table = header == "[[mods]]";
+            continue;
+        }
+        if !in_mods_table {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("modId") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        if let Some(end) = rest[1..].find(quote) {
+            ids.push(rest[1..1 + end].to_string());
+        }
+    }
+    ids
+}
+
+/// Adds the Modrinth version and project of each indexed file (looked up by
+/// SHA-1). This identifies installed jars exactly even when their mod id
+/// differs from the project slug, gives CurseForge candidates a slug to match
+/// against, and tells which dependencies the installed version itself needs.
+/// Network failures only make detection less precise; they never abort.
+pub(crate) async fn enrich_installed_index_with_modrinth(
+    client: &reqwest::Client,
+    index: &mut InstalledModIndex,
+) {
+    enrich_installed_index_with_modrinth_at(client, MODRINTH_API_BASE, index).await
+}
+
+async fn enrich_installed_index_with_modrinth_at(
+    client: &reqwest::Client,
+    api_base: &str,
+    index: &mut InstalledModIndex,
+) {
+    let hashes = index.sha1_hashes();
+    if hashes.is_empty() {
+        return;
+    }
+    let mut project_ids: Vec<String> = Vec::new();
+    for chunk in hashes.chunks(200) {
+        let body = serde_json::json!({ "hashes": chunk, "algorithm": "sha1" });
+        let response = client
+            .post(format!("{}/v2/version_files", api_base))
+            .timeout(std::time::Duration::from_secs(20))
+            .json(&body)
+            .send()
+            .await;
+        let versions = match response {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<serde_json::Value>().await {
+                    Ok(versions) => versions,
+                    Err(error) => {
+                        eprintln!("[ModDeps] 解析 Modrinth 文件哈希查询结果失败: {}", error);
+                        continue;
+                    }
+                }
+            }
+            Ok(response) => {
+                eprintln!("[ModDeps] Modrinth 文件哈希查询返回 {}", response.status());
+                continue;
+            }
+            Err(error) => {
+                eprintln!("[ModDeps] Modrinth 文件哈希查询失败: {}", error);
+                continue;
+            }
+        };
+        for project_id in index.apply_modrinth_versions(&versions) {
+            if !project_ids.contains(&project_id) {
+                project_ids.push(project_id);
+            }
+        }
+    }
+    for chunk in project_ids.chunks(100) {
+        let ids = serde_json::json!(chunk).to_string();
+        let url = format!("{}/v2/projects?ids={}", api_base, urlencoding(&ids));
+        match get_modrinth_json(client, &url).await {
+            Ok(projects) => {
+                for project in projects.as_array().into_iter().flatten() {
+                    if let (Some(project_id), Some(slug)) = (json_string(project, "id"), json_string(project, "slug")) {
+                        index.apply_modrinth_slug(&project_id, &slug);
+                    }
+                }
+            }
+            Err(error) => eprintln!("[ModDeps] 获取已安装 Modrinth 项目信息失败: {}", error),
+        }
+    }
+}
+
+/// Scans `dirs` off the async runtime and enriches the result with Modrinth
+/// projects.
+pub(crate) async fn load_installed_mod_index(dirs: Vec<PathBuf>) -> InstalledModIndex {
+    let mut index = tokio::task::spawn_blocking(move || InstalledModIndex::scan_all(&dirs))
+        .await
+        .unwrap_or_default();
+    let client = modrinth_client().await;
+    enrich_installed_index_with_modrinth(&client, &mut index).await;
+    index
+}
+
+/// Whether the selected instance can run mods downloaded for `target_mc` /
+/// `target_loader`: same Minecraft version, and a loader that accepts builds
+/// for the target loader (a Quilt instance also runs Fabric downloads). Only
+/// then do its mods count as installed for the download page.
+pub(crate) fn instance_matches_download_target(
+    instance_mc: &str,
+    instance_loader: &str,
+    target_mc: &str,
+    target_loader: &str,
+) -> bool {
+    let target_mc = target_mc.trim();
+    if target_mc.is_empty() || instance_mc.trim() != target_mc {
+        return false;
+    }
+    match canonical_mod_loader(target_loader) {
+        Some(target) => accepted_mod_loaders(instance_loader).contains(&target),
+        None => false,
+    }
+}
+
+/// Directories checked for already installed dependencies on the download
+/// page: the shared download cache for this Minecraft version and loader, plus
+/// `<instance>/mods` of the selected instance when it matches the download.
+fn dependency_index_dirs(
+    cache_dir: Option<PathBuf>,
+    instance_dir: Option<&str>,
+    instance_mc_version: Option<&str>,
+    instance_loader: Option<&str>,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = cache_dir.into_iter().collect();
+    let Some(instance_dir) = instance_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return dirs;
+    };
+    let matches = instance_matches_download_target(
+        instance_mc_version.unwrap_or(""),
+        instance_loader.unwrap_or(""),
+        mc_version,
+        mod_loader,
+    );
+    if matches {
+        dirs.push(Path::new(instance_dir).join("mods"));
+    } else {
+        println!(
+            "[ModDeps] 选中实例 ({} / {}) 与下载目标 ({} / {}) 不匹配，不参与已安装检查",
+            instance_mc_version.unwrap_or("?"),
+            instance_loader.unwrap_or("?"),
+            mc_version,
+            mod_loader
+        );
+    }
+    dirs
+}
+
+/// Mods already present where the download page's dependencies would end up:
+/// the download cache `download_resource_file` saves into and, when it
+/// matches, the selected instance.
+async fn installed_index_for_download_target(
+    mc_version: &str,
+    mod_loader: &str,
+    instance_dir: Option<&str>,
+    instance_mc_version: Option<&str>,
+    instance_loader: Option<&str>,
+) -> InstalledModIndex {
+    let cache_dir = match get_resource_download_dir("mod", mc_version, mod_loader) {
+        Ok(dir) => Some(dir),
+        Err(error) => {
+            eprintln!("[ModDeps] 无法定位 Mod 下载目录，跳过缓存目录的已安装检查: {}", error);
+            None
+        }
+    };
+    let dirs = dependency_index_dirs(
+        cache_dir,
+        instance_dir,
+        instance_mc_version,
+        instance_loader,
+        mc_version,
+        mod_loader,
+    );
+    load_installed_mod_index(dirs).await
+}
+
+// ---------------------------------------------------------------------------
+// Dependency walk
+// ---------------------------------------------------------------------------
+
+/// A dependency resolved to a concrete file, plus the references it requires.
+pub(crate) struct ResolvedDependencyNode<D> {
+    /// Stable project key such as `modrinth:AANobbMI` or `curseforge:394468`.
+    pub key: String,
+    pub identity: ModCandidateIdentity,
+    pub dependency: ResolvedModDependency,
+    pub requires: Vec<D>,
+}
+
+/// Breadth-first walk over required dependencies and their own requirements.
+///
+/// * `key_of` gives a reference's project key when it is known up front;
+///   version-only references learn theirs from `resolve`.
+/// * Each project is visited once, so dependency cycles terminate.
+/// * A dependency already in `installed` (or picked earlier in this walk) is
+///   not resolved again, but the requirements of the *installed* version
+///   (`installed_requires`) are still walked: a missing dependency of an
+///   installed dependency is completed too. When the installed version is
+///   unknown, its requirements are not guessed from another version.
+/// * A `modrinth:` key already installed is recognised before `resolve`, so
+///   fully satisfied dependencies cost no version lookup.
+/// * A lookup failure aborts the walk, except below an installed mod: checking
+///   what is already there must not block the dependencies of the new mod.
+pub(crate) async fn walk_required_dependencies<D, K, I, F, Fut>(
+    roots: Vec<D>,
+    root_key: Option<String>,
+    installed: &mut InstalledModIndex,
+    key_of: K,
+    installed_requires: I,
+    mut resolve: F,
+) -> Result<Vec<ResolvedModDependency>, String>
+where
+    K: Fn(&D) -> Option<String>,
+    I: Fn(&InstalledMatch) -> Vec<D>,
+    F: FnMut(D) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<ResolvedDependencyNode<D>>, String>>,
+{
+    // The flag marks references found below an installed mod.
+    let mut queue: VecDeque<(D, bool)> = roots.into_iter().map(|root| (root, false)).collect();
+    let mut seen: HashSet<String> = root_key.into_iter().collect();
+    let mut resolved = Vec::new();
+    let mut steps = 0;
+
+    while let Some((reference, below_installed)) = queue.pop_front() {
+        if resolved.len() >= MAX_AUTO_RESOLVED_DEPENDENCIES || steps >= MAX_DEPENDENCY_WALK_STEPS {
+            break;
+        }
+        steps += 1;
+        let reference_key = key_of(&reference);
+        if let Some(key) = &reference_key {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(project_id) = key.strip_prefix("modrinth:") {
+                let identity = ModCandidateIdentity {
+                    modrinth_project_id: Some(project_id.to_string()),
+                    ..Default::default()
+                };
+                if let Some(found) = installed.find(&identity) {
+                    println!("[ModDeps] 前置 {} 已安装（{}），继续检查它自己的前置", key, found.reason);
+                    queue.extend(installed_requires(&found).into_iter().map(|reference| (reference, true)));
+                    continue;
+                }
+            }
+        }
+        let node = match resolve(reference).await {
+            Ok(Some(node)) => node,
+            Ok(None) => continue,
+            Err(error) if below_installed => {
+                eprintln!("[ModDeps] 检查已安装前置的依赖失败，跳过: {}", error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if reference_key.as_deref() != Some(node.key.as_str()) && !seen.insert(node.key.clone()) {
+            continue;
+        }
+        if let Some(found) = installed.find(&node.identity) {
+            println!(
+                "[ModDeps] 跳过已安装的前置 {}: {}",
+                node.dependency.project_name, found.reason
+            );
+            queue.extend(installed_requires(&found).into_iter().map(|reference| (reference, true)));
+            continue;
+        }
+        installed.record(&node.identity);
+        queue.extend(node.requires.into_iter().map(|reference| (reference, below_installed)));
+        resolved.push(node.dependency);
+    }
+
+    Ok(resolved)
+}
+
+/// A required dependency as the platforms reference it: a Modrinth dependency
+/// object (`project_id` and/or `version_id`) or a CurseForge mod id.
+#[derive(Debug, Clone)]
+pub(crate) enum DependencyReference {
+    Modrinth(serde_json::Value),
+    CurseForge(i64),
+}
+
+impl DependencyReference {
+    fn key(&self) -> Option<String> {
+        match self {
+            Self::Modrinth(dependency) => {
+                json_string(dependency, "project_id").map(|id| format!("modrinth:{}", id))
+            }
+            Self::CurseForge(project_id) => Some(format!("curseforge:{}", project_id)),
+        }
+    }
+
+    /// Requirements of an installed mod's own version. Installed files are
+    /// identified on Modrinth only, so these are always Modrinth references.
+    fn installed_requires(found: &InstalledMatch) -> Vec<Self> {
+        found.required_dependencies().into_iter().map(Self::Modrinth).collect()
+    }
+}
+
+async fn resolve_dependency_reference(
+    reference: DependencyReference,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Result<Option<ResolvedDependencyNode<DependencyReference>>, String> {
+    match reference {
+        DependencyReference::Modrinth(dependency) => {
+            let client = modrinth_client().await;
+            resolve_modrinth_dependency_node(&client, dependency, mc_version, mod_loader).await
+        }
+        DependencyReference::CurseForge(project_id) => {
+            let client = curseforge_client().await;
+            resolve_curseforge_dependency_node(&client, project_id, mc_version, mod_loader).await
+        }
+    }
+}
+
+/// Walks the dependencies of the selected file with the real platform APIs.
+async fn walk_download_dependencies(
+    roots: Vec<DependencyReference>,
+    root_key: Option<String>,
+    installed: &mut InstalledModIndex,
+    mc_version: String,
+    mod_loader: String,
+) -> Result<Vec<ResolvedModDependency>, String> {
+    walk_required_dependencies(
+        roots,
+        root_key,
+        installed,
+        DependencyReference::key,
+        DependencyReference::installed_requires,
+        move |reference: DependencyReference| {
+            let mc_version = mc_version.clone();
+            let mod_loader = mod_loader.clone();
+            async move { resolve_dependency_reference(reference, &mc_version, &mod_loader).await }
+        },
+    )
+    .await
+}
+
+async fn resolve_modrinth_dependency_node(
+    client: &reqwest::Client,
+    dependency: serde_json::Value,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Result<Option<ResolvedDependencyNode<DependencyReference>>, String> {
+    let pinned_project = json_string(&dependency, "project_id");
+    let pinned_version = json_string(&dependency, "version_id");
+    let Some(version) = resolve_modrinth_dependency_version(
+        client,
+        pinned_project.as_deref(),
+        pinned_version.as_deref(),
+        mc_version,
+        mod_loader,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(download_url) = primary_modrinth_file_url(&version) else {
+        return Ok(None);
+    };
+    let Some(project_id) = json_string(&version, "project_id").or(pinned_project) else {
+        return Ok(None);
+    };
+    let (project_slug, project_name) = get_modrinth_project_identity(client, &project_id).await;
+    Ok(Some(ResolvedDependencyNode {
+        key: format!("modrinth:{}", project_id),
+        identity: ModCandidateIdentity {
+            modrinth_project_id: Some(project_id.clone()),
+            names: vec![project_slug.clone()],
+            sha1: modrinth_file_sha1s(&version),
+            file_name: primary_modrinth_file_name(&version),
+        },
+        requires: required_modrinth_dependencies(&version)
+            .into_iter()
+            .map(DependencyReference::Modrinth)
+            .collect(),
+        dependency: ResolvedModDependency {
+            project_id,
+            project_slug,
+            project_name,
+            download_url,
+        },
+    }))
 }
 
 /// Resolve the selected Modrinth file's transitive `required` dependencies.
 ///
-/// A URL that does not belong to Modrinth deliberately returns an empty list:
-/// the selected CurseForge file cannot be safely matched without its file ID.
+/// Dependencies already present in the download directory for this Minecraft
+/// version and loader, or in the selected instance (`instance_dir`, used only
+/// when its version and loader match the download), are left out; the
+/// requirements of their installed versions are still checked. A URL that
+/// does not belong to Modrinth deliberately returns an empty list: the selected
+/// CurseForge file cannot be safely matched without its file ID.
 #[allow(dependency_on_unit_never_type_fallback)]
 #[tauri::command]
 pub async fn get_modrinth_required_dependencies(
@@ -540,6 +1625,9 @@ pub async fn get_modrinth_required_dependencies(
     mc_version: String,
     mod_loader: String,
     download_url: String,
+    instance_dir: Option<String>,
+    instance_mc_version: Option<String>,
+    instance_loader: Option<String>,
 ) -> Result<Vec<ResolvedModDependency>, String> {
     let project_slug = project_slug.trim();
     if project_slug.is_empty() || download_url.trim().is_empty() {
@@ -548,7 +1636,8 @@ pub async fn get_modrinth_required_dependencies(
 
     let client = modrinth_client().await;
     let root_versions_url = format!(
-        "https://api.modrinth.com/v2/project/{}/version",
+        "{}/v2/project/{}/version",
+        MODRINTH_API_BASE,
         urlencoding(project_slug),
     );
     let root_versions = get_modrinth_json(&client, &root_versions_url).await?;
@@ -568,62 +1657,28 @@ pub async fn get_modrinth_required_dependencies(
         return Ok(Vec::new());
     };
 
-    let mut queue: VecDeque<serde_json::Value> = required_modrinth_dependencies(root_version).into();
-    let mut seen_projects = HashSet::new();
-    if let Some(root_project_id) = json_string(root_version, "project_id") {
-        seen_projects.insert(root_project_id);
-    }
-    let mut resolved = Vec::new();
-
-    while let Some(dependency) = queue.pop_front() {
-        if resolved.len() >= MAX_AUTO_RESOLVED_DEPENDENCIES {
-            break;
-        }
-        let dependency_project_id = json_string(&dependency, "project_id");
-        if let Some(project_id) = dependency_project_id.as_ref() {
-            if !seen_projects.insert(project_id.clone()) {
-                continue;
-            }
-        }
-
-        let Some(version) = resolve_modrinth_dependency_version(
-            &client,
-            &dependency,
-            &mc_version,
-            &mod_loader,
-        )
-        .await?
-        else {
-            continue;
-        };
-        let Some(download_url) = primary_modrinth_file_url(&version) else {
-            continue;
-        };
-        let project_id = json_string(&version, "project_id")
-            .or(dependency_project_id)
-            .unwrap_or_else(|| "unknown".to_string());
-        // A dependency may specify only a version ID. Record its actual project
-        // after fetching it so version-only dependency cycles are still broken.
-        if !seen_projects.contains(&project_id) {
-            seen_projects.insert(project_id.clone());
-        } else if dependency.get("project_id").is_none() {
-            continue;
-        }
-        let (project_slug, project_name) = get_modrinth_project_identity(&client, &project_id).await;
-
-        queue.extend(required_modrinth_dependencies(&version));
-        resolved.push(ResolvedModDependency {
-            project_id,
-            project_slug,
-            project_name,
-            download_url,
-        });
-    }
-
-    Ok(resolved)
+    let mut installed = installed_index_for_download_target(
+        &mc_version,
+        &mod_loader,
+        instance_dir.as_deref(),
+        instance_mc_version.as_deref(),
+        instance_loader.as_deref(),
+    )
+    .await;
+    walk_download_dependencies(
+        required_modrinth_dependencies(root_version)
+            .into_iter()
+            .map(DependencyReference::Modrinth)
+            .collect(),
+        json_string(root_version, "project_id").map(|id| format!("modrinth:{}", id)),
+        &mut installed,
+        mc_version,
+        mod_loader,
+    )
+    .await
 }
 
-fn curseforge_file_download_url(file: &serde_json::Value) -> Option<String> {
+pub(crate) fn curseforge_file_download_url(file: &serde_json::Value) -> Option<String> {
     if let Some(url) = json_string(file, "downloadUrl").filter(|url| !url.is_empty()) {
         return Some(url);
     }
@@ -654,52 +1709,84 @@ fn curseforge_required_dependency_ids(file: &serde_json::Value) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-fn curseforge_file_supports(
+/// SHA-1 hashes of a CurseForge file (`HashAlgo::Sha1` is 1), lower-cased.
+pub(crate) fn curseforge_file_sha1s(file: &serde_json::Value) -> Vec<String> {
+    file.get("hashes")
+        .and_then(|hashes| hashes.as_array())
+        .map(|hashes| {
+            hashes
+                .iter()
+                .filter(|hash| hash.get("algo").and_then(|algo| algo.as_i64()) == Some(1))
+                .filter_map(|hash| hash.get("value").and_then(|value| value.as_str()))
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// How well a CurseForge file fits the instance, like `modrinth_loader_rank`:
+/// `None` unless the file lists the exact Minecraft version and fits the loader.
+/// Files without a loader tag are legacy (mostly pre-1.14 Forge) or
+/// loader-agnostic libraries and fit any loader at the best rank; with an
+/// unknown loader only those fit. A Quilt instance takes Fabric-tagged files at
+/// a lower rank.
+fn curseforge_loader_rank(
     file: &serde_json::Value,
     mc_version: &str,
     mod_loader: &str,
-) -> bool {
-    let Some(game_versions) = file.get("gameVersions").and_then(|versions| versions.as_array()) else {
-        return false;
-    };
-    if !game_versions.iter().any(|version| version.as_str() == Some(mc_version)) {
-        return false;
+) -> Option<usize> {
+    let game_versions = file.get("gameVersions").and_then(|versions| versions.as_array())?;
+    let mc_version = mc_version.trim();
+    if mc_version.is_empty() || !game_versions.iter().any(|version| version.as_str() == Some(mc_version)) {
+        return None;
     }
 
-    let loader = mod_loader.trim().to_ascii_lowercase();
-    if loader.is_empty() || loader == "universal" || loader == "vanilla" {
-        return true;
-    }
-
-    let known_loaders = ["fabric", "forge", "neoforge", "quilt", "liteloader", "ornithe"];
     let tagged_loaders: Vec<String> = game_versions
         .iter()
         .filter_map(|version| version.as_str())
         .map(|version| version.to_ascii_lowercase())
-        .filter(|version| known_loaders.contains(&version.as_str()))
+        .filter(|version| KNOWN_MOD_LOADERS.contains(&version.as_str()))
         .collect();
-
-    // Dependencies without a loader tag are generally universal libraries.
-    tagged_loaders.is_empty() || tagged_loaders.iter().any(|tag| tag == &loader)
+    if tagged_loaders.is_empty() {
+        return Some(0);
+    }
+    let tagged: Vec<&str> = tagged_loaders.iter().map(String::as_str).collect();
+    loader_preference(&accepted_mod_loaders(mod_loader), &tagged)
 }
 
-fn select_curseforge_compatible_file(
+/// Chooses the CurseForge file for a dependency among files compatible with the
+/// Minecraft version and loader, ordered by `compare_dependency_candidates`
+/// (`releaseType` 1 release, 2 beta, 3 alpha; `fileDate`); the higher file id
+/// breaks remaining ties. Server packs and unavailable files are never picked.
+pub(crate) fn select_curseforge_compatible_file(
     files: &[serde_json::Value],
     mc_version: &str,
     mod_loader: &str,
 ) -> Option<serde_json::Value> {
-    // Prefer stable releases, then beta and alpha, while preserving CurseForge's
-    // newest-first API ordering within each release channel.
-    for release_type in [1_i64, 2, 3] {
-        if let Some(file) = files.iter().find(|file| {
-            file.get("releaseType").and_then(|kind| kind.as_i64()) == Some(release_type)
-                && curseforge_file_supports(file, mc_version, mod_loader)
+    let id = |file: &serde_json::Value| file.get("id").and_then(|id| id.as_i64()).unwrap_or(0);
+    files
+        .iter()
+        .filter(|file| {
+            !file.get("isServerPack").and_then(|flag| flag.as_bool()).unwrap_or(false)
+                && file.get("isAvailable").and_then(|flag| flag.as_bool()).unwrap_or(true)
                 && curseforge_file_download_url(file).is_some()
-        }) {
-            return Some(file.clone());
-        }
-    }
-    None
+        })
+        .filter_map(|file| {
+            let release_type = file
+                .get("releaseType")
+                .and_then(|kind| kind.as_i64())
+                .filter(|kind| (1..=3).contains(kind))?;
+            let rank = DependencyCandidateRank {
+                channel: (release_type - 1) as u8,
+                loader: curseforge_loader_rank(file, mc_version, mod_loader)?,
+                published: file.get("fileDate").and_then(|date| date.as_str()).unwrap_or(""),
+            };
+            Some((rank, file))
+        })
+        .min_by(|(left, left_file), (right, right_file)| {
+            compare_dependency_candidates(left, right).then_with(|| id(right_file).cmp(&id(left_file)))
+        })
+        .map(|(_, file)| file.clone())
 }
 
 async fn get_curseforge_json(
@@ -721,20 +1808,55 @@ async fn get_curseforge_json(
         .map_err(|error| format!("Failed to parse CurseForge response: {}", error))
 }
 
-async fn get_curseforge_files(
+/// Files of a CurseForge project, newest first. With `mc_version` the list is
+/// filtered server-side, so older Minecraft versions are not cut off by paging.
+pub(crate) async fn get_curseforge_files(
     client: &reqwest::Client,
     project_id: i64,
+    mc_version: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let url = format!(
-        "https://api.curseforge.com/v1/mods/{}/files?pageSize=1000",
-        project_id,
-    );
-    let response = get_curseforge_json(client, &url).await?;
-    Ok(response
-        .get("data")
-        .and_then(|files| files.as_array())
-        .cloned()
-        .unwrap_or_default())
+    get_curseforge_files_at(client, CURSEFORGE_API_BASE, project_id, mc_version).await
+}
+
+async fn get_curseforge_files_at(
+    client: &reqwest::Client,
+    api_base: &str,
+    project_id: i64,
+    mc_version: Option<&str>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let game_version_filter = mc_version
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(|version| format!("&gameVersion={}", urlencoding(version)))
+        .unwrap_or_default();
+    let mut files = Vec::new();
+    for page in 0..CURSEFORGE_MAX_FILE_PAGES {
+        let url = format!(
+            "{}/v1/mods/{}/files?pageSize={}&index={}{}",
+            api_base,
+            project_id,
+            CURSEFORGE_FILES_PAGE_SIZE,
+            page * CURSEFORGE_FILES_PAGE_SIZE,
+            game_version_filter,
+        );
+        let response = get_curseforge_json(client, &url).await?;
+        let page_files = response
+            .get("data")
+            .and_then(|files| files.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let page_len = page_files.len();
+        files.extend(page_files);
+        let total = response
+            .get("pagination")
+            .and_then(|pagination| pagination.get("totalCount"))
+            .and_then(|total| total.as_u64())
+            .map(|total| total as usize);
+        if page_len < CURSEFORGE_FILES_PAGE_SIZE || total.map(|total| files.len() >= total).unwrap_or(false) {
+            break;
+        }
+    }
+    Ok(files)
 }
 
 async fn get_curseforge_project_by_slug(
@@ -760,7 +1882,7 @@ async fn get_curseforge_project_by_slug(
         .ok_or_else(|| format!("Project not found on CurseForge: {}", slug))
 }
 
-async fn get_curseforge_project_identity(
+pub(crate) async fn get_curseforge_project_identity(
     client: &reqwest::Client,
     project_id: i64,
 ) -> (String, String) {
@@ -775,9 +1897,133 @@ async fn get_curseforge_project_identity(
     (slug, name)
 }
 
+async fn resolve_curseforge_dependency_node(
+    client: &reqwest::Client,
+    project_id: i64,
+    mc_version: &str,
+    mod_loader: &str,
+) -> Result<Option<ResolvedDependencyNode<DependencyReference>>, String> {
+    let files = get_curseforge_files(client, project_id, Some(mc_version)).await?;
+    let Some(file) = select_curseforge_compatible_file(&files, mc_version, mod_loader) else {
+        return Ok(None);
+    };
+    let Some(download_url) = curseforge_file_download_url(&file) else {
+        return Ok(None);
+    };
+    let (project_slug, project_name) = get_curseforge_project_identity(client, project_id).await;
+    Ok(Some(ResolvedDependencyNode {
+        key: format!("curseforge:{}", project_id),
+        identity: ModCandidateIdentity {
+            modrinth_project_id: None,
+            names: vec![project_slug.clone()],
+            sha1: curseforge_file_sha1s(&file),
+            file_name: json_string(&file, "fileName"),
+        },
+        requires: curseforge_required_dependency_ids(&file)
+            .into_iter()
+            .map(DependencyReference::CurseForge)
+            .collect(),
+        dependency: ResolvedModDependency {
+            project_id: project_id.to_string(),
+            project_slug,
+            project_name,
+            download_url,
+        },
+    }))
+}
+
+/// File id and file name of a CurseForge CDN link. The two path segments are
+/// `id / 1000` and `id % 1000`, not padded: `https://edge.forgecdn.net/files/4466/12/x.jar`
+/// (also `mediafilez.forgecdn.net`) is file 4466012.
+fn parse_curseforge_cdn_link(link: &str) -> Option<(i64, String)> {
+    let parsed = url::Url::parse(link.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "forgecdn.net" && !host.ends_with(".forgecdn.net") {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    if segments.next()? != "files" {
+        return None;
+    }
+    let thousands: i64 = segments.next()?.parse().ok()?;
+    let rest: i64 = segments.next()?.parse().ok()?;
+    let file_name = segments.next()?;
+    if file_name.is_empty() || segments.next().is_some() || !(0..1000).contains(&rest) || thousands < 0 {
+        return None;
+    }
+    let file_name = urlencoding::decode(file_name).ok()?.into_owned();
+    Some((thousands.checked_mul(1000)?.checked_add(rest)?, file_name))
+}
+
+/// Whether `link` is the download link of `file`: the same URL, or the same
+/// file id and name on another CDN host.
+fn is_curseforge_file_link(file: &serde_json::Value, link: &str) -> bool {
+    let Some(download_url) = curseforge_file_download_url(file) else {
+        return false;
+    };
+    download_url == link
+        || matches!(
+            (parse_curseforge_cdn_link(&download_url), parse_curseforge_cdn_link(link)),
+            (Some(left), Some(right)) if left == right
+        )
+}
+
+/// The CurseForge file behind a CDN link, fetched by the id in the link
+/// (`GET /v1/mods/{modId}/files/{fileId}`) and checked against the link.
+/// `Ok(None)` when the link carries no file id.
+async fn get_curseforge_file_by_link_at(
+    client: &reqwest::Client,
+    api_base: &str,
+    project_id: i64,
+    link: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some((file_id, _)) = parse_curseforge_cdn_link(link) else {
+        return Ok(None);
+    };
+    let url = format!("{}/v1/mods/{}/files/{}", api_base, project_id, file_id);
+    let response = get_curseforge_json(client, &url).await?;
+    let file = response.get("data").cloned().unwrap_or_default();
+    if !is_curseforge_file_link(&file, link) {
+        return Err(format!("CurseForge 返回的文件 {} 与所选下载链接不一致", file_id));
+    }
+    Ok(Some(file))
+}
+
+/// The CurseForge file the user selected: fetched by the file id in its CDN
+/// link, or else searched for in the project's file list. An error means the
+/// dependency lookup is incomplete, never "no dependencies".
+async fn find_selected_curseforge_file(
+    client: &reqwest::Client,
+    api_base: &str,
+    project_id: i64,
+    download_url: &str,
+    mc_version: &str,
+) -> Result<serde_json::Value, String> {
+    let mut lookup_error = String::new();
+    match get_curseforge_file_by_link_at(client, api_base, project_id, download_url).await {
+        Ok(Some(file)) => return Ok(file),
+        Ok(None) => {}
+        Err(error) => lookup_error = format!("（{}）", error),
+    }
+    for mc_filter in [Some(mc_version), None] {
+        let files = get_curseforge_files_at(client, api_base, project_id, mc_filter).await?;
+        if let Some(file) = files.into_iter().find(|file| is_curseforge_file_link(file, download_url)) {
+            return Ok(file);
+        }
+    }
+    Err(format!(
+        "前置依赖查询不完整：在 CurseForge 上找不到所选文件 {}{}",
+        download_url, lookup_error
+    ))
+}
+
 /// Resolve the selected CurseForge file's transitive required dependencies.
 /// CurseForge identifies required files by project rather than file ID, so the
-/// latest compatible stable file is selected for each dependency project.
+/// best compatible file (release first) is selected for each dependency
+/// project. Dependencies already present in the download directory for this
+/// Minecraft version and loader, or in the matching selected instance, are left
+/// out. Fails, rather than returning an empty list, when the selected file
+/// cannot be found.
 #[allow(dependency_on_unit_never_type_fallback)]
 #[tauri::command]
 pub async fn get_curseforge_required_dependencies(
@@ -785,9 +2031,13 @@ pub async fn get_curseforge_required_dependencies(
     mc_version: String,
     mod_loader: String,
     download_url: String,
+    instance_dir: Option<String>,
+    instance_mc_version: Option<String>,
+    instance_loader: Option<String>,
 ) -> Result<Vec<ResolvedModDependency>, String> {
     let project_slug = project_slug.trim();
-    if project_slug.is_empty() || download_url.trim().is_empty() {
+    let download_url = download_url.trim();
+    if project_slug.is_empty() || download_url.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -797,40 +2047,35 @@ pub async fn get_curseforge_required_dependencies(
         .get("id")
         .and_then(|id| id.as_i64())
         .ok_or_else(|| format!("CurseForge project {} has no ID", project_slug))?;
-    let root_files = get_curseforge_files(&client, root_project_id).await?;
-    let Some(root_file) = root_files.into_iter().find(|file| {
-        curseforge_file_download_url(file).as_deref() == Some(download_url.as_str())
-    }) else {
-        return Ok(Vec::new());
-    };
+    let root_file =
+        find_selected_curseforge_file(&client, CURSEFORGE_API_BASE, root_project_id, download_url, &mc_version).await?;
 
-    let mut queue: VecDeque<i64> = curseforge_required_dependency_ids(&root_file).into();
-    let mut seen_projects = HashSet::from([root_project_id]);
-    let mut resolved = Vec::new();
-
-    while let Some(project_id) = queue.pop_front() {
-        if resolved.len() >= MAX_AUTO_RESOLVED_DEPENDENCIES || !seen_projects.insert(project_id) {
-            continue;
-        }
-
-        let files = get_curseforge_files(&client, project_id).await?;
-        let Some(file) = select_curseforge_compatible_file(&files, &mc_version, &mod_loader) else {
-            continue;
-        };
-        let Some(download_url) = curseforge_file_download_url(&file) else {
-            continue;
-        };
-        let (project_slug, project_name) = get_curseforge_project_identity(&client, project_id).await;
-        queue.extend(curseforge_required_dependency_ids(&file));
-        resolved.push(ResolvedModDependency {
-            project_id: project_id.to_string(),
-            project_slug,
-            project_name,
-            download_url,
-        });
-    }
-
-    Ok(resolved)
+    let mut installed = installed_index_for_download_target(
+        &mc_version,
+        &mod_loader,
+        instance_dir.as_deref(),
+        instance_mc_version.as_deref(),
+        instance_loader.as_deref(),
+    )
+    .await;
+    // Requirements of installed mods are Modrinth references: one that leads
+    // back to the mod being downloaded must not fetch it a second time.
+    installed.record(&ModCandidateIdentity {
+        names: vec![project_slug.to_string()],
+        sha1: curseforge_file_sha1s(&root_file),
+        ..Default::default()
+    });
+    walk_download_dependencies(
+        curseforge_required_dependency_ids(&root_file)
+            .into_iter()
+            .map(DependencyReference::CurseForge)
+            .collect(),
+        Some(format!("curseforge:{}", root_project_id)),
+        &mut installed,
+        mc_version,
+        mod_loader,
+    )
+    .await
 }
 
 async fn get_mod_files(mod_id: &str) -> Result<HashMap<String, Vec<(Vec<String>, String)>>, Box<dyn std::error::Error>> {
@@ -1505,3 +2750,864 @@ pub async fn search_curseforge_projects(
     serde_json::to_string(&response_data).map_err(|_e| "Failed to serialize JSON".to_string())
 }
 
+/// HTTP server on 127.0.0.1 for tests; no test reaches the internet.
+#[cfg(test)]
+pub(crate) mod test_http {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) struct TestServer {
+        pub base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestServer {
+        /// Serves `routes` (path without query, body) with status 200 and
+        /// everything else with 404.
+        pub(crate) fn start(routes: Vec<(&str, Vec<u8>)>) -> Self {
+            let routes: Vec<(String, Vec<u8>)> =
+                routes.into_iter().map(|(path, body)| (path.to_string(), body)).collect();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let routes = routes.clone();
+                    let log = Arc::clone(&log);
+                    std::thread::spawn(move || answer(stream, &routes, &log));
+                }
+            });
+            Self { base, requests }
+        }
+
+        /// Requested paths (with query), in arrival order.
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        pub(crate) fn hits(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    fn answer(mut stream: std::net::TcpStream, routes: &[(String, Vec<u8>)], log: &Mutex<Vec<String>>) {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut expected = None;
+        while expected.map(|length| request.len() < length).unwrap_or(true) {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+            if expected.is_none() {
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let body = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|length| length.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    expected = Some(end + 4 + body);
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&request);
+        let target = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+        log.lock().unwrap().push(target.clone());
+        let path = target.split('?').next().unwrap_or("/");
+        let (status, body) = match routes.iter().find(|(route, _)| route == path) {
+            Some((_, body)) => ("200 OK", body.as_slice()),
+            None => ("404 Not Found", &[][..]),
+        };
+        let head = format!("HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, body.len());
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+    }
+}
+
+#[cfg(test)]
+mod dependency_resolution_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    fn modrinth_version(
+        number: &str,
+        kind: &str,
+        game_versions: &[&str],
+        loaders: &[&str],
+        published: &str,
+    ) -> serde_json::Value {
+        json!({
+            "id": format!("id-{}", number),
+            "project_id": "AANobbMI",
+            "version_number": number,
+            "version_type": kind,
+            "game_versions": game_versions,
+            "loaders": loaders,
+            "date_published": published,
+            "files": [{
+                "url": format!("https://cdn.modrinth.com/{}.jar", number),
+                "filename": format!("{}.jar", number),
+                "primary": true,
+                "hashes": { "sha1": format!("SHA-{}", number) }
+            }]
+        })
+    }
+
+    fn selected_number(versions: &[serde_json::Value], mc: &str, loader: &str) -> Option<String> {
+        select_modrinth_version(versions, mc, loader)
+            .and_then(|version| json_string(version, "version_number"))
+    }
+
+    #[test]
+    fn release_is_preferred_over_newer_beta() {
+        // Mirrors Sodium for Fabric 1.21.1 in the E2E run: the two newest
+        // versions are betas, the auto-installer must still pick 0.8.13.
+        let versions = vec![
+            modrinth_version("0.8.14-beta.2", "beta", &["1.21.1"], &["fabric"], "2025-11-20T00:00:00Z"),
+            modrinth_version("0.8.14-beta.1", "beta", &["1.21.1"], &["fabric"], "2025-11-10T00:00:00Z"),
+            modrinth_version("0.8.13", "release", &["1.21.1"], &["fabric"], "2025-11-01T00:00:00Z"),
+            modrinth_version("0.8.12", "release", &["1.21.1"], &["fabric"], "2025-10-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&versions, "1.21.1", "Fabric").as_deref(), Some("0.8.13"));
+    }
+
+    #[test]
+    fn beta_is_used_only_without_a_matching_release() {
+        // Releases exist, but not for Fabric on 1.21.1: the beta wins over the
+        // alpha, and the releases of other loaders / versions stay excluded.
+        let versions = vec![
+            modrinth_version("2.0-alpha", "alpha", &["1.21.1"], &["fabric"], "2025-12-01T00:00:00Z"),
+            modrinth_version("1.9-beta", "beta", &["1.21.1"], &["fabric"], "2025-11-01T00:00:00Z"),
+            modrinth_version("1.8-neoforge", "release", &["1.21.1"], &["neoforge"], "2025-12-02T00:00:00Z"),
+            modrinth_version("1.8-1.21.4", "release", &["1.21.4"], &["fabric"], "2025-12-03T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&versions, "1.21.1", "fabric").as_deref(), Some("1.9-beta"));
+        assert_eq!(selected_number(&versions, "1.21.1", "neoforge").as_deref(), Some("1.8-neoforge"));
+    }
+
+    #[test]
+    fn wrong_loader_or_minecraft_version_is_never_selected() {
+        let versions = vec![
+            modrinth_version("forge-build", "release", &["1.21.1"], &["forge"], "2025-01-01T00:00:00Z"),
+            modrinth_version("other-mc", "release", &["1.21", "1.21.2"], &["fabric"], "2025-01-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&versions, "1.21.1", "fabric"), None);
+        assert_eq!(selected_number(&versions, "1.21.1", "neoforge"), None);
+        // An unknown loader cannot be matched, so nothing is guessed.
+        assert_eq!(selected_number(&versions, "1.21.1", "universal"), None);
+        assert_eq!(selected_number(&versions, "1.21.1", ""), None);
+    }
+
+    #[test]
+    fn newest_release_wins_within_the_channel() {
+        let versions = vec![
+            modrinth_version("older", "release", &["1.20.1"], &["forge"], "2024-01-01T00:00:00Z"),
+            modrinth_version("newer", "release", &["1.20.1"], &["forge"], "2024-06-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&versions, "1.20.1", "forge").as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn loader_names_are_canonicalized() {
+        assert_eq!(canonical_mod_loader("NeoForge"), Some("neoforge"));
+        assert_eq!(canonical_mod_loader("1.21.1-neoforge-21.1.267"), Some("neoforge"));
+        assert_eq!(canonical_mod_loader("fabricloader"), Some("fabric"));
+        assert_eq!(canonical_mod_loader("e2e-fabric-1.21.1"), Some("fabric"));
+        assert_eq!(canonical_mod_loader("quilt_loader"), Some("quilt"));
+        assert_eq!(canonical_mod_loader("Forge"), Some("forge"));
+        assert_eq!(canonical_mod_loader("universal"), None);
+        assert_eq!(canonical_mod_loader("Vanilla"), None);
+    }
+
+    fn curseforge_file(id: i64, release_type: i64, versions: &[&str], date: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "fileName": format!("file-{}.jar", id),
+            "downloadUrl": format!("https://edge.forgecdn.net/files/{}.jar", id),
+            "releaseType": release_type,
+            "gameVersions": versions,
+            "fileDate": date,
+            "hashes": [{ "value": format!("SHA{}", id), "algo": 1 }, { "value": "md5", "algo": 2 }]
+        })
+    }
+
+    #[test]
+    fn curseforge_prefers_release_for_the_matching_loader() {
+        let mut server_pack = curseforge_file(5, 1, &["1.20.1", "Forge"], "2025-05-01T00:00:00Z");
+        server_pack["isServerPack"] = json!(true);
+        let files = vec![
+            curseforge_file(1, 2, &["1.20.1", "Forge"], "2025-04-01T00:00:00Z"),
+            curseforge_file(2, 1, &["1.20.1", "Fabric"], "2025-03-01T00:00:00Z"),
+            curseforge_file(3, 1, &["1.20.1", "Forge"], "2025-02-01T00:00:00Z"),
+            curseforge_file(4, 1, &["1.19.2", "Forge"], "2025-06-01T00:00:00Z"),
+            server_pack,
+        ];
+        let picked = select_curseforge_compatible_file(&files, "1.20.1", "forge").unwrap();
+        assert_eq!(picked["id"], 3);
+        assert_eq!(curseforge_file_sha1s(&picked), vec!["sha3".to_string()]);
+
+        // Only a beta exists for NeoForge: it is used as the fallback.
+        let neo_files = vec![
+            curseforge_file(6, 2, &["1.21.1", "NeoForge"], "2025-04-01T00:00:00Z"),
+            curseforge_file(7, 1, &["1.21.1", "Fabric"], "2025-05-01T00:00:00Z"),
+        ];
+        let picked = select_curseforge_compatible_file(&neo_files, "1.21.1", "NeoForge").unwrap();
+        assert_eq!(picked["id"], 6);
+        assert!(select_curseforge_compatible_file(&neo_files, "1.20.1", "neoforge").is_none());
+    }
+
+    #[test]
+    fn installed_index_matches_hash_project_and_mod_id() {
+        let mut index = InstalledModIndex::default();
+        index.add_jar("sodium-fabric-0.8.13+mc1.21.1.jar", Some("003C114C"), &["sodium".into(), "indium".into()]);
+        index.add_jar("fabric-api.jar", Some("FAB1"), &["fabric-api".into()]);
+        let projects = index.apply_modrinth_versions(&json!({ "fab1": { "project_id": "P7dR8mSH" } }));
+        assert_eq!(projects, vec!["P7dR8mSH".to_string()]);
+
+        let same_file = ModCandidateIdentity { sha1: vec!["003c114c".into()], ..Default::default() };
+        assert!(index.find(&same_file).is_some());
+
+        let same_project = ModCandidateIdentity {
+            modrinth_project_id: Some("P7dR8mSH".into()),
+            names: vec!["something-else".into()],
+            ..Default::default()
+        };
+        assert!(index.find(&same_project).is_some());
+
+        // A newer Sodium build: other hash and file name, same mod id.
+        let newer_sodium = ModCandidateIdentity {
+            modrinth_project_id: Some("AANobbMI".into()),
+            names: vec!["sodium".into()],
+            sha1: vec!["a9b9ad08".into()],
+            file_name: Some("sodium-fabric-0.8.14-beta.2+mc1.21.1.jar".into()),
+        };
+        assert!(index.find(&newer_sodium).is_some());
+        // Ids an installed mod `provides` count as installed too.
+        assert!(index.has_mod_key("Indium"));
+
+        let sodium_extra = ModCandidateIdentity {
+            modrinth_project_id: Some("PtjYWJkn".into()),
+            names: vec!["sodium-extra".into()],
+            sha1: vec!["7a4eddd9".into()],
+            file_name: Some("sodium-extra-fabric-0.9.5+mc1.21.1.jar".into()),
+        };
+        assert!(index.find(&sodium_extra).is_none());
+
+        index.record(&sodium_extra);
+        assert!(index.find(&sodium_extra).is_some());
+        // Ids read from a downloaded jar are compared loosely as well.
+        let downloaded = ModCandidateIdentity { names: vec!["sodium_extra".into()], ..Default::default() };
+        assert!(index.find(&downloaded).is_some());
+    }
+
+    #[test]
+    fn loose_names_do_not_merge_different_modrinth_projects() {
+        let mut index = InstalledModIndex::default();
+        index.add_jar("example_lib-1.0.jar", Some("aaaa"), &["example_lib".into(), "example_alias".into()]);
+        let candidate = |project: Option<&str>, name: &str| ModCandidateIdentity {
+            modrinth_project_id: project.map(str::to_owned),
+            names: vec![name.to_string()],
+            ..Default::default()
+        };
+
+        // The installed file is not known to Modrinth: the loose match stands.
+        assert!(index.find(&candidate(Some("OTHER"), "examplelib")).is_some());
+
+        index.apply_modrinth_versions(&json!({ "aaaa": { "project_id": "EXAMPLE" } }));
+        // Same letters, another project: a different mod.
+        assert!(index.find(&candidate(Some("OTHER"), "examplelib")).is_none());
+        assert!(index.find(&candidate(Some("OTHER"), "example-alias")).is_none());
+        // Same project, or nothing to compare (CurseForge candidates).
+        assert!(index.find(&candidate(Some("EXAMPLE"), "examplelib")).is_some());
+        assert!(index.find(&candidate(None, "examplelib")).is_some());
+        // The declared id or a `provides` alias counts whatever the project.
+        assert!(index.find(&candidate(Some("OTHER"), "Example_Lib")).is_some());
+        assert!(index.find(&candidate(Some("OTHER"), "example_alias")).is_some());
+
+        // A slug learned from Modrinth is an exact name too.
+        index.apply_modrinth_slug("EXAMPLE", "example-library");
+        assert!(index.find(&candidate(None, "example-library")).is_some());
+    }
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rtl-mod-deps-{}-{}-{}", name, std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_jar(dir: &Path, name: &str, entries: &[(&str, &str)]) {
+        let file = File::create(dir.join(name)).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (entry, content) in entries {
+            writer.start_file(*entry, options).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn scan_reads_fabric_quilt_and_forge_metadata() {
+        let dir = unique_temp_dir("scan");
+        write_jar(&dir, "sodium-fabric.jar", &[(
+            "fabric.mod.json",
+            r#"{"schemaVersion":1,"id":"sodium","version":"0.8.13","provides":["indium"]}"#,
+        )]);
+        write_jar(&dir, "qsl.jar", &[(
+            "quilt.mod.json",
+            r#"{"quilt_loader":{"id":"quilted_fabric_api","provides":["fabric-api",{"id":"fabric"}]}}"#,
+        )]);
+        write_jar(&dir, "neo-pack.jar", &[(
+            "META-INF/neoforge.mods.toml",
+            "modLoader=\"javafml\"\n[[mods]]\nmodId=\"firstmod\"\n[[mods]] # second\nmodId = 'secondmod'\n[[dependencies.firstmod]]\nmodId=\"geckolib\"\ntype=\"required\"\n",
+        )]);
+        write_jar(&dir, "disabled.jar.disabled", &[("fabric.mod.json", r#"{"id":"disabledmod"}"#)]);
+
+        let index = InstalledModIndex::scan(&dir);
+        for mod_id in ["sodium", "indium", "quilted_fabric_api", "fabric-api", "fabric", "firstmod", "secondmod"] {
+            assert!(index.has_mod_key(mod_id), "{} should be indexed", mod_id);
+        }
+        // Dependencies declared in mods.toml are not installed mods.
+        assert!(!index.has_mod_key("geckolib"));
+        // Disabled jars are not loaded by the game.
+        assert!(!index.has_mod_key("disabledmod"));
+        assert_eq!(index.sha1_hashes().len(), 3);
+        assert_eq!(
+            index.sha1_hashes().contains(&file_sha1(&dir.join("qsl.jar")).unwrap()),
+            true
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mods_toml_ids_ignore_multiline_strings() {
+        let content = concat!(
+            "# it's \"\"\" only a comment\r\n",
+            "[[mods]]\r\n",
+            "displayName = \"Create's \\\" mod\"\r\n",
+            "modId = \"create\"\r\n",
+            "description = '''\r\n[[mods]]\r\nmodId = \"fake_literal\"\r\n''''\r\n",
+            "[[mods]] # second\r\n",
+            "credits = \"\"\"\r\n[[mods]]\r\nmodId = \"fake_basic\" \\\"\"\"\r\n[[dependencies.x]]\r\n\"\"\"\r\n",
+            "modId = 'ponder'\r\n",
+            "[[dependencies.create]]\r\n",
+            "modId = \"flywheel\"\r\n",
+        );
+        assert_eq!(mods_toml_mod_ids(content), vec!["create".to_string(), "ponder".to_string()]);
+        // An inline multi-line string closes on its own line.
+        assert_eq!(
+            mods_toml_mod_ids("[[mods]]\ndescription='''modId=\"fake\"'''\nmodId=\"real\"\n"),
+            vec!["real".to_string()]
+        );
+    }
+
+    #[test]
+    fn mods_toml_ids_skip_dependency_tables() {
+        let content = "[[mods]]\nmodId=\"create\"\n[[dependencies.create]]\nmodId=\"flywheel\"\n[mods.extra]\nmodId=\"not-a-mod\"\n";
+        assert_eq!(mods_toml_mod_ids(content), vec!["create".to_string()]);
+    }
+
+    fn graph_node(reference: &str) -> Option<ResolvedDependencyNode<String>> {
+        let (project, requires): (&str, &[&str]) = match reference {
+            "A" => ("A", &["ver:C", "ROOT"]),
+            "B" => ("B", &["ver:A", "D"]),
+            "ver:C" => ("C", &["A"]),
+            "D" => ("D", &["E"]),
+            "E" => ("E", &[]),
+            "ROOT" => ("ROOT", &["A"]),
+            _ => return None,
+        };
+        Some(ResolvedDependencyNode {
+            key: format!("modrinth:{}", project),
+            identity: ModCandidateIdentity {
+                modrinth_project_id: Some(project.to_string()),
+                names: vec![format!("{}-mod", project.to_ascii_lowercase())],
+                ..Default::default()
+            },
+            dependency: ResolvedModDependency {
+                project_id: project.to_string(),
+                project_slug: project.to_ascii_lowercase(),
+                project_name: project.to_string(),
+                download_url: format!("https://example.invalid/{}.jar", project),
+            },
+            requires: requires.iter().map(|r| r.to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn walk_recurses_breaks_cycles_and_skips_installed() {
+        let mut installed = InstalledModIndex::default();
+        // D is already installed, so neither D nor its own requirement E is fetched.
+        installed.add_jar("d.jar", None, &["d-mod".to_string()]);
+        let mut resolve_calls: Vec<String> = Vec::new();
+
+        let resolved = futures::executor::block_on(walk_required_dependencies(
+            vec!["A".to_string(), "B".to_string()],
+            Some("modrinth:ROOT".to_string()),
+            &mut installed,
+            |reference: &String| {
+                (!reference.starts_with("ver:")).then(|| format!("modrinth:{}", reference))
+            },
+            |_: &InstalledMatch| Vec::new(),
+            |reference: String| {
+                resolve_calls.push(reference.clone());
+                std::future::ready(Ok(graph_node(&reference)))
+            },
+        ))
+        .unwrap();
+
+        let names: Vec<&str> = resolved.iter().map(|dep| dep.project_id.as_str()).collect();
+        // C is the dependency of a dependency and is still installed.
+        assert_eq!(names, vec!["A", "B", "C"]);
+        // The cycles A -> ROOT and C -> A stop at already visited projects;
+        // "ver:A" is resolved once to learn its project, then dropped.
+        assert_eq!(resolve_calls, vec!["A", "B", "ver:C", "ver:A", "D"]);
+        assert!(installed.find(&graph_node("B").unwrap().identity).is_some());
+    }
+
+    #[test]
+    fn quilt_prefers_quilt_builds_and_falls_back_to_fabric() {
+        assert_eq!(accepted_mod_loaders("Quilt"), vec!["quilt", "fabric"]);
+        assert_eq!(accepted_mod_loaders("fabric"), vec!["fabric"]);
+        assert!(accepted_mod_loaders("vanilla").is_empty());
+
+        let versions = vec![
+            modrinth_version("fabric-new", "release", &["1.21.1"], &["fabric"], "2025-06-01T00:00:00Z"),
+            modrinth_version("quilt-old", "release", &["1.21.1"], &["quilt"], "2025-01-01T00:00:00Z"),
+            modrinth_version("both", "release", &["1.20.1"], &["fabric", "quilt"], "2025-07-01T00:00:00Z"),
+        ];
+        // Same channel: a Quilt build wins over a newer Fabric build.
+        assert_eq!(selected_number(&versions, "1.21.1", "quilt").as_deref(), Some("quilt-old"));
+        // A Fabric instance never takes the Quilt-only build.
+        assert_eq!(selected_number(&versions, "1.21.1", "fabric").as_deref(), Some("fabric-new"));
+        // A build listing both loaders is a Quilt build.
+        assert_eq!(selected_number(&versions, "1.20.1", "quilt").as_deref(), Some("both"));
+
+        // Sodium on Quilt has only Fabric builds: the Fabric release is used,
+        // still release before beta.
+        let fabric_only = vec![
+            modrinth_version("0.8.14-beta.2", "beta", &["1.21.1"], &["fabric"], "2025-11-20T00:00:00Z"),
+            modrinth_version("0.8.13", "release", &["1.21.1"], &["fabric"], "2025-11-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&fabric_only, "1.21.1", "quilt").as_deref(), Some("0.8.13"));
+
+        let quilt_only = vec![
+            modrinth_version("qsl", "release", &["1.21.1"], &["quilt"], "2025-01-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&quilt_only, "1.21.1", "fabric"), None);
+        // Forge and NeoForge do not borrow builds from each other.
+        let forge_only = vec![
+            modrinth_version("forge", "release", &["1.20.1"], &["forge"], "2025-01-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&forge_only, "1.20.1", "neoforge"), None);
+    }
+
+    #[test]
+    fn modrinth_quilt_compares_channel_before_loader() {
+        // Quilt has only a beta, Fabric has a release: the Fabric release wins.
+        let versions = vec![
+            modrinth_version("quilt-beta", "beta", &["1.21.1"], &["quilt"], "2025-09-01T00:00:00Z"),
+            modrinth_version("fabric-release", "release", &["1.21.1"], &["fabric"], "2025-03-01T00:00:00Z"),
+            modrinth_version("fabric-alpha", "alpha", &["1.21.1"], &["fabric"], "2025-10-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&versions, "1.21.1", "quilt").as_deref(), Some("fabric-release"));
+
+        // Both have a release: the Quilt release wins, even though older.
+        let mut both = versions.clone();
+        both.push(modrinth_version("quilt-release", "release", &["1.21.1"], &["quilt"], "2025-01-01T00:00:00Z"));
+        assert_eq!(selected_number(&both, "1.21.1", "quilt").as_deref(), Some("quilt-release"));
+
+        // Only betas: still the Quilt one first, the newest Fabric beta otherwise.
+        let betas = vec![
+            modrinth_version("fabric-beta-new", "beta", &["1.21.1"], &["fabric"], "2025-12-01T00:00:00Z"),
+            modrinth_version("quilt-beta", "beta", &["1.21.1"], &["quilt"], "2025-01-01T00:00:00Z"),
+            modrinth_version("fabric-beta-old", "beta", &["1.21.1"], &["fabric"], "2025-06-01T00:00:00Z"),
+        ];
+        assert_eq!(selected_number(&betas, "1.21.1", "quilt").as_deref(), Some("quilt-beta"));
+        assert_eq!(selected_number(&betas[..1], "1.21.1", "quilt").as_deref(), Some("fabric-beta-new"));
+        assert_eq!(selected_number(&[betas[2].clone(), betas[0].clone()], "1.21.1", "quilt").as_deref(), Some("fabric-beta-new"));
+
+        // Non-Quilt instances are unchanged: Fabric ignores the Quilt release.
+        assert_eq!(selected_number(&both, "1.21.1", "fabric").as_deref(), Some("fabric-release"));
+    }
+
+    #[test]
+    fn curseforge_quilt_compares_channel_before_loader() {
+        // Quilt has only a beta, Fabric has a release: the Fabric release wins.
+        let files = vec![
+            curseforge_file(1, 2, &["1.21.1", "Quilt"], "2025-09-01T00:00:00Z"),
+            curseforge_file(2, 1, &["1.21.1", "Fabric"], "2025-03-01T00:00:00Z"),
+            curseforge_file(3, 3, &["1.21.1", "Fabric"], "2025-10-01T00:00:00Z"),
+        ];
+        assert_eq!(select_curseforge_compatible_file(&files, "1.21.1", "quilt").unwrap()["id"], 2);
+
+        // Both have a release: the Quilt release wins, even though older.
+        let mut both = files.clone();
+        both.push(curseforge_file(4, 1, &["1.21.1", "Quilt"], "2025-01-01T00:00:00Z"));
+        assert_eq!(select_curseforge_compatible_file(&both, "1.21.1", "Quilt").unwrap()["id"], 4);
+
+        // Non-Quilt instances are unchanged.
+        assert_eq!(select_curseforge_compatible_file(&both, "1.21.1", "fabric").unwrap()["id"], 2);
+    }
+
+    #[test]
+    fn curseforge_quilt_falls_back_to_fabric_files() {
+        let files = vec![
+            curseforge_file(1, 1, &["1.21.1", "Fabric"], "2025-06-01T00:00:00Z"),
+            curseforge_file(2, 1, &["1.21.1", "Quilt"], "2025-01-01T00:00:00Z"),
+            curseforge_file(3, 1, &["1.21.1", "Forge"], "2025-07-01T00:00:00Z"),
+        ];
+        assert_eq!(select_curseforge_compatible_file(&files, "1.21.1", "quilt").unwrap()["id"], 2);
+        assert_eq!(select_curseforge_compatible_file(&files, "1.21.1", "fabric").unwrap()["id"], 1);
+
+        let fabric_files = vec![
+            curseforge_file(4, 2, &["1.21.1", "Fabric"], "2025-06-01T00:00:00Z"),
+            curseforge_file(5, 1, &["1.21.1", "Fabric"], "2025-05-01T00:00:00Z"),
+        ];
+        assert_eq!(select_curseforge_compatible_file(&fabric_files, "1.21.1", "Quilt").unwrap()["id"], 5);
+
+        let quilt_files = vec![curseforge_file(6, 1, &["1.21.1", "Quilt"], "2025-01-01T00:00:00Z")];
+        assert!(select_curseforge_compatible_file(&quilt_files, "1.21.1", "fabric").is_none());
+    }
+
+    #[test]
+    fn selected_instance_is_checked_only_when_it_matches_the_download() {
+        assert!(instance_matches_download_target("1.21.1", "Fabric", "1.21.1", "fabric"));
+        // Fabric downloads also run on a Quilt instance, not the other way round.
+        assert!(instance_matches_download_target("1.21.1", "quilt", "1.21.1", "Fabric"));
+        assert!(!instance_matches_download_target("1.21.1", "fabric", "1.21.1", "quilt"));
+        assert!(!instance_matches_download_target("1.21.4", "fabric", "1.21.1", "fabric"));
+        assert!(!instance_matches_download_target("1.21.1", "neoforge", "1.21.1", "forge"));
+        assert!(!instance_matches_download_target("1.21.1", "", "1.21.1", "fabric"));
+        assert!(!instance_matches_download_target("", "fabric", "", "fabric"));
+
+        let cache = unique_temp_dir("cache");
+        let instance = unique_temp_dir("instance");
+        fs::create_dir_all(instance.join("mods")).unwrap();
+        write_jar(&cache, "sodium.jar", &[("fabric.mod.json", r#"{"id":"sodium"}"#)]);
+        write_jar(&instance.join("mods"), "qfapi.jar", &[(
+            "quilt.mod.json",
+            r#"{"quilt_loader":{"id":"quilted_fabric_api","provides":[{"id":"fabric-api","version":"0.116.7"}]}}"#,
+        )]);
+        let instance_dir = instance.to_string_lossy().to_string();
+
+        // No selected instance: only the download cache.
+        let dirs = dependency_index_dirs(Some(cache.clone()), None, None, None, "1.21.1", "fabric");
+        assert_eq!(dirs, vec![cache.clone()]);
+        let index = InstalledModIndex::scan_all(&dirs);
+        assert!(index.has_mod_key("sodium"));
+        assert!(!index.has_mod_key("fabric-api"));
+
+        // Matching instance: a mod in either directory counts as installed.
+        let dirs = dependency_index_dirs(
+            Some(cache.clone()),
+            Some(&instance_dir),
+            Some("1.21.1"),
+            Some("Quilt"),
+            "1.21.1",
+            "fabric",
+        );
+        assert_eq!(dirs, vec![cache.clone(), instance.join("mods")]);
+        let index = InstalledModIndex::scan_all(&dirs);
+        assert!(index.has_mod_key("sodium"));
+        assert!(index.has_mod_key("fabric-api"));
+
+        // Another Minecraft version or loader: the instance is ignored.
+        for (mc, loader) in [("1.20.1", "quilt"), ("1.21.1", "neoforge")] {
+            let dirs = dependency_index_dirs(Some(cache.clone()), Some(&instance_dir), Some(mc), Some(loader), "1.21.1", "fabric");
+            assert_eq!(dirs, vec![cache.clone()]);
+        }
+        // No cache directory: the matching instance alone is still checked.
+        let dirs = dependency_index_dirs(None, Some(&instance_dir), Some("1.21.1"), Some("fabric"), "1.21.1", "fabric");
+        assert_eq!(dirs, vec![instance.join("mods")]);
+
+        let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&instance);
+    }
+
+    #[test]
+    fn walk_skips_fabric_api_provided_by_quilted_fabric_api() {
+        let dir = unique_temp_dir("qfapi");
+        write_jar(&dir, "qfapi.jar", &[(
+            "quilt.mod.json",
+            r#"{"quilt_loader":{"id":"quilted_fabric_api","provides":[{"id":"fabric-api","version":"0.116.7"}]}}"#,
+        )]);
+        let mut installed = InstalledModIndex::scan_all(&[dir.clone()]);
+        let node = |project: &str, slug: &str, requires: &[&str]| ResolvedDependencyNode {
+            key: format!("modrinth:{}", project),
+            identity: ModCandidateIdentity {
+                modrinth_project_id: Some(project.to_string()),
+                names: vec![slug.to_string()],
+                ..Default::default()
+            },
+            dependency: ResolvedModDependency {
+                project_id: project.to_string(),
+                project_slug: slug.to_string(),
+                project_name: slug.to_string(),
+                download_url: format!("https://example.invalid/{}.jar", slug),
+            },
+            requires: requires.iter().map(|r| r.to_string()).collect(),
+        };
+
+        // sodium-extra -> sodium (missing) and fabric-api (provided by QFAPI).
+        let resolved = futures::executor::block_on(walk_required_dependencies(
+            vec!["AANobbMI".to_string(), "P7dR8mSH".to_string()],
+            Some("modrinth:PtjYWJkn".to_string()),
+            &mut installed,
+            |reference: &String| Some(format!("modrinth:{}", reference)),
+            |_: &InstalledMatch| Vec::new(),
+            |reference: String| {
+                let resolved = match reference.as_str() {
+                    "AANobbMI" => Some(node("AANobbMI", "sodium", &["P7dR8mSH"])),
+                    "P7dR8mSH" => Some(node("P7dR8mSH", "fabric-api", &[])),
+                    _ => None,
+                };
+                std::future::ready(Ok(resolved))
+            },
+        ))
+        .unwrap();
+        let slugs: Vec<&str> = resolved.iter().map(|dep| dep.project_slug.as_str()).collect();
+        assert_eq!(slugs, vec!["sodium"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn dependency_ref(project: &str) -> serde_json::Value {
+        json!({ "project_id": project, "version_id": null, "dependency_type": "required" })
+    }
+
+    fn plain_node(project: &str, requires: &[&str]) -> ResolvedDependencyNode<DependencyReference> {
+        let slug = format!("mod-{}", project.to_ascii_lowercase());
+        ResolvedDependencyNode {
+            key: format!("modrinth:{}", project),
+            identity: ModCandidateIdentity {
+                modrinth_project_id: Some(project.to_string()),
+                names: vec![slug.clone()],
+                ..Default::default()
+            },
+            dependency: ResolvedModDependency {
+                project_id: project.to_string(),
+                project_slug: slug.clone(),
+                project_name: slug.clone(),
+                download_url: format!("https://example.invalid/{}.jar", slug),
+            },
+            requires: requires.iter().map(|id| DependencyReference::Modrinth(dependency_ref(id))).collect(),
+        }
+    }
+
+    /// Walks from `root`, returning the resolved projects and the lookups made.
+    /// Projects starting with `ERR` fail to resolve.
+    fn walk_from(root: &str, installed: &mut InstalledModIndex) -> (Result<Vec<String>, String>, Vec<String>) {
+        let mut lookups = Vec::new();
+        let resolved = futures::executor::block_on(walk_required_dependencies(
+            vec![DependencyReference::Modrinth(dependency_ref(root))],
+            Some("modrinth:ROOT".to_string()),
+            installed,
+            DependencyReference::key,
+            DependencyReference::installed_requires,
+            |reference: DependencyReference| {
+                let key = reference.key().unwrap_or_default();
+                let project = key.trim_start_matches("modrinth:").to_string();
+                lookups.push(project.clone());
+                std::future::ready(if project.starts_with("ERR") {
+                    Err(format!("{} 查询失败", project))
+                } else {
+                    Ok(Some(plain_node(&project, &[])))
+                })
+            },
+        ));
+        (
+            resolved.map(|found| found.into_iter().map(|dependency| dependency.project_id).collect()),
+            lookups,
+        )
+    }
+
+    #[test]
+    fn walk_checks_the_dependencies_of_installed_versions() {
+        // The selected mod needs A, which is installed and needs B (missing),
+        // C (installed, needing A again) and the failing ERR.
+        let mut installed = InstalledModIndex::default();
+        installed.add_jar("a.jar", Some("aa"), &["mod-a".into()]);
+        installed.add_jar("c.jar", Some("cc"), &["mod-c".into()]);
+        installed.apply_modrinth_versions(&json!({
+            "aa": { "project_id": "A", "dependencies": [
+                dependency_ref("ERR"),
+                dependency_ref("B"),
+                dependency_ref("C"),
+                { "project_id": "OPT", "dependency_type": "optional" },
+            ] },
+            "cc": { "project_id": "C", "dependencies": [dependency_ref("A"), dependency_ref("ROOT")] },
+        }));
+        let (resolved, lookups) = walk_from("A", &mut installed.clone());
+        assert_eq!(resolved.unwrap(), vec!["B"]);
+        // Installed projects cost no lookup, a failing check does not abort.
+        assert_eq!(lookups, vec!["ERR", "B"]);
+
+        // Once B is there nothing is downloaded any more.
+        installed.add_jar("b.jar", Some("bb"), &["mod-b".into()]);
+        installed.apply_modrinth_versions(&json!({ "bb": { "project_id": "B", "dependencies": [] } }));
+        let mut complete = InstalledModIndex::default();
+        complete.merge(installed);
+        complete.apply_modrinth_versions(&json!({
+            "aa": { "project_id": "A", "dependencies": [dependency_ref("B"), dependency_ref("C")] },
+        }));
+        let (resolved, lookups) = walk_from("A", &mut complete);
+        assert!(resolved.unwrap().is_empty());
+        assert!(lookups.is_empty());
+
+        // A failing lookup of the new mod's own dependency still aborts.
+        assert!(walk_from("ERR", &mut InstalledModIndex::default()).0.is_err());
+    }
+
+    #[test]
+    fn walk_does_not_guess_dependencies_of_unidentified_jars() {
+        // A is installed but unknown to Modrinth: it is not downloaded, and the
+        // requirements of the version that was looked up are not used for it.
+        let mut installed = InstalledModIndex::default();
+        installed.add_jar("a.jar", Some("aa"), &["mod-a".into()]);
+        let resolved = futures::executor::block_on(walk_required_dependencies(
+            vec![DependencyReference::Modrinth(dependency_ref("A"))],
+            None,
+            &mut installed,
+            DependencyReference::key,
+            DependencyReference::installed_requires,
+            |_: DependencyReference| std::future::ready(Ok(Some(plain_node("A", &["B"])))),
+        ))
+        .unwrap();
+        assert!(resolved.is_empty());
+    }
+
+    #[test]
+    fn every_installed_copy_contributes_its_requirements() {
+        // Cache and instance hold different versions of the same project.
+        let mut installed = InstalledModIndex::default();
+        installed.add_jar("a-2.jar", Some("a2"), &["mod-a".into()]);
+        installed.add_jar("a-1.jar", Some("a1"), &["mod-a".into()]);
+        installed.apply_modrinth_versions(&json!({
+            "a2": { "project_id": "A", "dependencies": [] },
+            "a1": { "project_id": "A", "dependencies": [dependency_ref("B")] },
+        }));
+        assert_eq!(walk_from("A", &mut installed).0.unwrap(), vec!["B"]);
+    }
+
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn enrichment_attaches_versions_to_the_matching_files() {
+        let server = test_http::TestServer::start(vec![
+            (
+                "/v2/version_files",
+                json!({ "aa": { "project_id": "A", "dependencies": [dependency_ref("B")] } }).to_string().into_bytes(),
+            ),
+            ("/v2/projects", json!([{ "id": "A", "slug": "a-slug" }]).to_string().into_bytes()),
+        ]);
+        let mut index = InstalledModIndex::default();
+        index.add_jar("a.jar", Some("AA"), &["mod_a".into()]);
+        index.add_jar("other.jar", Some("bb"), &["other".into()]);
+        enrich_installed_index_with_modrinth_at(&local_client(), &server.base, &mut index).await;
+
+        let find = |name: &str| {
+            index
+                .find(&ModCandidateIdentity { names: vec![name.to_string()], ..Default::default() })
+                .unwrap()
+        };
+        assert_eq!(find("a-slug").required_dependencies(), vec![dependency_ref("B")]);
+        assert!(find("other").required_dependencies().is_empty());
+        assert_eq!(server.hits(), 2);
+    }
+
+    #[tokio::test]
+    async fn pinned_versions_are_used_only_when_they_fit() {
+        let pinned_old = modrinth_version("1.0", "release", &["1.21.1"], &["fabric"], "2025-01-01T00:00:00Z");
+        let newest = modrinth_version("2.0", "release", &["1.21.1"], &["fabric"], "2025-06-01T00:00:00Z");
+        let wrong_mc = modrinth_version("0.9", "release", &["1.20.1"], &["fabric"], "2024-01-01T00:00:00Z");
+        let server = test_http::TestServer::start(vec![
+            ("/v2/version/id-1.0", pinned_old.to_string().into_bytes()),
+            ("/v2/version/id-0.9", wrong_mc.to_string().into_bytes()),
+            ("/v2/project/AANobbMI/version", json!([newest, pinned_old]).to_string().into_bytes()),
+        ]);
+        let client = local_client();
+        let pick = |project: Option<&'static str>, version: Option<&'static str>| {
+            let client = client.clone();
+            let base = server.base.clone();
+            async move {
+                resolve_modrinth_dependency_version_at(&client, &base, project, version, "1.21.1", "fabric")
+                    .await
+                    .map(|found| found.and_then(|version| json_string(&version, "version_number")))
+            }
+        };
+
+        // The pinned version fits: it wins over the newer release, and the
+        // project's versions are not even listed.
+        assert_eq!(pick(Some("AANobbMI"), Some("id-1.0")).await.unwrap().as_deref(), Some("1.0"));
+        assert_eq!(server.requests(), vec!["/v2/version/id-1.0"]);
+        // Made for another Minecraft version, or gone: the project's best one.
+        assert_eq!(pick(Some("AANobbMI"), Some("id-0.9")).await.unwrap().as_deref(), Some("2.0"));
+        assert_eq!(pick(None, Some("id-0.9")).await.unwrap().as_deref(), Some("2.0"));
+        assert_eq!(pick(Some("AANobbMI"), Some("gone")).await.unwrap().as_deref(), Some("2.0"));
+        assert_eq!(pick(Some("AANobbMI"), None).await.unwrap().as_deref(), Some("2.0"));
+        // Nothing to fall back to.
+        assert!(pick(None, Some("gone")).await.is_err());
+        assert_eq!(pick(None, None).await.unwrap(), None);
+    }
+
+    #[test]
+    fn curseforge_cdn_links_are_parsed_numerically() {
+        let parse = |link: &str| parse_curseforge_cdn_link(link).map(|(id, name)| format!("{} {}", id, name));
+        // Neither segment is padded and the first has no fixed length.
+        assert_eq!(parse("https://edge.forgecdn.net/files/4466/12/x.jar").as_deref(), Some("4466012 x.jar"));
+        assert_eq!(parse("https://mediafilez.forgecdn.net/files/12345/6/a%2Bb.jar").as_deref(), Some("12345006 a+b.jar"));
+        assert_eq!(parse("https://edge.forgecdn.net/files/5013/012/x.jar").as_deref(), Some("5013012 x.jar"));
+        assert_eq!(parse("https://edge.forgecdn.net/files/2/345/x.jar").as_deref(), Some("2345 x.jar"));
+        for link in [
+            "https://cdn.modrinth.com/files/4466/12/x.jar",
+            "https://notforgecdn.net/files/4466/12/x.jar",
+            "https://edge.forgecdn.net/files/4466/1200/x.jar",
+            "https://edge.forgecdn.net/files/4466/x.jar",
+            "https://edge.forgecdn.net/avatars/4466/12/x.png",
+            "not a link",
+        ] {
+            assert_eq!(parse(link), None, "{}", link);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_curseforge_file_is_fetched_by_id() {
+        let mut file = curseforge_file(4466012, 1, &["1.21.1", "Fabric"], "2025-01-01T00:00:00Z");
+        file["downloadUrl"] = json!("https://edge.forgecdn.net/files/4466/12/a%2Bb.jar");
+        let mut listed = curseforge_file(77, 1, &["1.21.1", "Fabric"], "2025-01-01T00:00:00Z");
+        listed["downloadUrl"] = json!("https://example.invalid/listed.jar");
+        let server = test_http::TestServer::start(vec![
+            ("/v1/mods/10/files/4466012", json!({ "data": file }).to_string().into_bytes()),
+            ("/v1/mods/10/files", json!({ "data": [listed] }).to_string().into_bytes()),
+        ]);
+        let client = local_client();
+        let select = |link: &'static str| {
+            let client = client.clone();
+            let base = server.base.clone();
+            async move { find_selected_curseforge_file(&client, &base, 10, link, "1.21.1").await }
+        };
+
+        // Found by id on any CDN host, without paging through the file list.
+        let found = select("https://mediafilez.forgecdn.net/files/4466/12/a+b.jar").await.unwrap();
+        assert_eq!(found["id"], 4466012);
+        assert_eq!(server.requests(), vec!["/v1/mods/10/files/4466012"]);
+
+        // The id exists but belongs to another file: not accepted.
+        let error = select("https://edge.forgecdn.net/files/4466/12/other.jar").await.unwrap_err();
+        assert!(error.contains("前置依赖查询不完整"), "{}", error);
+        // Unknown id: an error instead of "no dependencies".
+        assert!(select("https://edge.forgecdn.net/files/9999/1/x.jar").await.is_err());
+        // A link without an id is still found in the list.
+        assert_eq!(select("https://example.invalid/listed.jar").await.unwrap()["id"], 77);
+    }
+}
