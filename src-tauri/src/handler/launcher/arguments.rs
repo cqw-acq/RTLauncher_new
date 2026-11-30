@@ -790,41 +790,73 @@ fn read_rtl_isolation(version_dir: &Path) -> Option<IsolationState> {
     }
 }
 
-/// 读取 PCL2 的版本隔离配置：`versions/<name>/PCL/Setup.ini` 的 `VersionArgumentIndie`
-fn read_pcl2_isolation(version_dir: &Path) -> Option<IsolationState> {
-    let bytes = std::fs::read(version_dir.join("PCL").join("Setup.ini")).ok()?;
+/// 读取 ini / cfg 风格文件里的 `key=value`（大小写不敏感），返回所有匹配值
+fn read_ini_values(path: &Path, wanted: &str) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
     let content = String::from_utf8_lossy(&bytes);
+    let mut values = Vec::new();
     for line in content.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('[') || line.starts_with(';') || line.starts_with('#') {
+        if line.is_empty()
+            || line.starts_with('[')
+            || line.starts_with(';')
+            || line.starts_with('#')
+        {
             continue;
         }
         let Some(eq) = line.find('=') else { continue };
-        if !line[..eq].trim().eq_ignore_ascii_case("VersionArgumentIndie") {
-            continue;
+        if line[..eq].trim().eq_ignore_ascii_case(wanted) {
+            values.push(line[eq + 1..].trim().to_string());
         }
-        return match line[eq + 1..].trim() {
-            "1" => Some(IsolationState::Isolated),
-            "0" => Some(IsolationState::Shared),
-            _ => None,
-        };
     }
-    None
+    values
 }
 
-/// 读取 HMCL 的版本设置：`hmcl.json` 里该版本的 `gameDir` 指向 `versions/<name>` 就是隔离
-fn read_hmcl_isolation(version_dir: &Path) -> Option<IsolationState> {
-    let name = version_dir.file_name()?.to_string_lossy().to_string();
-    let game_dir = crate::handler::config::hmcl_instance_game_dir(&name)?;
-    let normalized = game_dir.replace('\\', "/");
-    if normalized
-        .trim_end_matches('/')
-        .ends_with(&format!("versions/{}", name))
-    {
-        Some(IsolationState::Isolated)
-    } else {
-        Some(IsolationState::Shared)
+/// 读取 PCL2 的版本隔离配置：`versions/<name>/PCL/Setup.ini`。
+///
+/// 2.9.x 存的是布尔 `VersionArgumentIndieV2`；更早的版本存
+/// `VersionArgumentIndie`，取值 0 = 跟随全局、1 = 隔离、2 = 共享，**不是布尔**。
+/// 认不出来的取值一律返回 `None`，交给首次确认兜底 (PR #106 CodeRabbit)。
+fn read_pcl2_isolation(version_dir: &Path) -> Option<IsolationState> {
+    let setup_ini = version_dir.join("PCL").join("Setup.ini");
+
+    let v2 = read_ini_values(&setup_ini, "VersionArgumentIndieV2")
+        .into_iter()
+        .next()
+        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(IsolationState::Isolated),
+            "false" | "0" => Some(IsolationState::Shared),
+            _ => None,
+        });
+    if v2.is_some() {
+        return v2;
     }
+
+    read_ini_values(&setup_ini, "VersionArgumentIndie")
+        .into_iter()
+        .next()
+        .and_then(|value| match value.as_str() {
+            "1" => Some(IsolationState::Isolated),
+            "2" => Some(IsolationState::Shared),
+            _ => None,
+        })
+}
+
+/// 读取 HMCL 3 的每版本设置：`versions/<name>/hmclversion.cfg` 的 `gameDirType`。
+///
+/// `version` / `custom` 都不读根目录；只有 `global`（或认不出来的值）返回
+/// `None`，交给首次确认 (PR #106 CodeRabbit)。
+fn read_hmcl_isolation(version_dir: &Path) -> Option<IsolationState> {
+    read_ini_values(&version_dir.join("hmclversion.cfg"), "gameDirType")
+        .into_iter()
+        .next()
+        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "version" | "1" => Some(IsolationState::Isolated),
+            "custom" | "2" => Some(IsolationState::Isolated),
+            _ => None,
+        })
 }
 
 /// 判定某个版本目录的隔离状态：只认显式标记，不做内容推断
@@ -3046,15 +3078,58 @@ mod isolation_tests {
     }
 
     #[test]
-    fn pcl2_setup_ini_is_honored() {
+    fn pcl2_legacy_isolation_values_are_mapped_correctly() {
         let (root, version_dir) = fixture("1.20.1");
         let setup_ini = version_dir.join("PCL").join("Setup.ini");
         fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
 
+        // 1 = 隔离
         fs::write(&setup_ini, "[Setup]\nVersionArgumentIndie=1\n").unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
 
+        // 2 = 共享
+        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndie=2\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+
+        // 0 = 跟随全局，不替用户决定：按“未知”处理，交给首次确认
         fs::write(&setup_ini, "[Setup]\nVersionArgumentIndie=0\n").unwrap();
+        assert_eq!(
+            detect_instance_isolation(&version_dir),
+            IsolationState::Unknown
+        );
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn pcl2_v2_boolean_wins_over_the_legacy_value() {
+        let (root, version_dir) = fixture("1.20.1");
+        let setup_ini = version_dir.join("PCL").join("Setup.ini");
+        fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
+
+        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndieV2=True\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndieV2=False\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+
+        // 两个键同时存在时 V2 优先
+        fs::write(
+            &setup_ini,
+            "[Setup]\nVersionArgumentIndie=1\nVersionArgumentIndieV2=False\n",
+        )
+        .unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn hmcl_per_version_cfg_is_honored() {
+        let (root, version_dir) = fixture("1.20.1");
+        let cfg = version_dir.join("hmclversion.cfg");
+
+        fs::write(&cfg, "gameDirType=version\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        fs::write(&cfg, "gameDirType=global\n").unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
     }
 

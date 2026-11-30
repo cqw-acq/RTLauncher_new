@@ -13,6 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { useAccountContext } from "@/components/accounts/account-provider";
 import type { GameDirectoryResolution } from "@/hooks/use-instance-path";
+import { notifyIsolationChanged } from "@/hooks/use-instance-path";
 import { isTauriRuntime } from "@/lib/tauri-runtime";
 import { log4jParser } from "@/components/launch/log4j-progress-parser";
 import { useI18n } from "@/components/i18n/use-i18n";
@@ -421,20 +422,29 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         );
         if (resolution.needsConfirm) {
           const useIsolation = await ask(
-            `版本「${resolution.name}」的目录里有存档 / 设置等内容，但启动器没有记录它是否开启版本隔离。\n\n` +
-              `· 按“版本隔离”启动：游戏读 ${resolution.name} 自己的目录；\n` +
-              `· 按“不隔离”启动：游戏读 .minecraft 根目录（和以前一样，世界列表不会变空）。\n\n` +
-              `要按“版本隔离”启动吗？`,
-            { title: "版本隔离确认", kind: "warning" }
+            t("launch.provider.isolationConfirmMessage", {
+              instance: resolution.name,
+            }),
+            {
+              title: t("launch.provider.isolationConfirmTitle"),
+              kind: "warning",
+            }
           );
           await invoke("set_instance_isolation_cmd", {
             minecraftPath: merged.minecraftPath,
             name: resolution.name,
             isolated: useIsolation,
           });
+          // 通知已挂载的页面重新解析目录，否则截图／世界页会继续读旧目录
+          notifyIsolationChanged();
           addLog(
             "info",
-            `版本隔离：${resolution.name} 已设为${useIsolation ? "隔离" : "不隔离"}`
+            t(
+              useIsolation
+                ? "launch.provider.isolationSetIsolated"
+                : "launch.provider.isolationSetShared",
+              { instance: resolution.name }
+            )
           );
         }
 

@@ -121,37 +121,6 @@ fn hmcl_config_files() -> Vec<PathBuf> {
     files
 }
 
-/// 读取并解析 HMCL 配置
-fn read_hmcl_config(config_file: &Path) -> Option<HMCLConfig> {
-    let content = fs::read_to_string(config_file).ok()?;
-    serde_json::from_str::<HMCLConfig>(&content).ok()
-}
-
-/// 读取 HMCL 里某个版本配置的游戏目录。
-///
-/// HMCL 的版本隔离表现为该版本配置了独立的 `gameDir`（指向 `versions/<name>`），
-/// 没配置就是共享根目录 (PR #106 cqw-acq nit 3)。
-pub fn hmcl_instance_game_dir(version_name: &str) -> Option<String> {
-    for config_file in hmcl_config_files() {
-        let Some(config) = read_hmcl_config(&config_file) else {
-            continue;
-        };
-        let Some(instance) = config
-            .configurations
-            .as_ref()
-            .and_then(|configs: &serde_json::Value| configs.get(version_name))
-        else {
-            continue;
-        };
-        return instance
-            .get("gameDir")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
-    }
-    None
-}
-
 /// 从 HMCL 配置文件中提取游戏目录
 fn detect_hmcl_minecraft_paths() -> Vec<String> {
     let mut paths = Vec::new();
