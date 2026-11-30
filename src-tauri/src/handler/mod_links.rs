@@ -833,8 +833,9 @@ impl InstalledModIndex {
         Self::scan_jars(dir, &HashSet::new())
     }
 
-    /// Like `scan`, skipping jars whose lower-cased file name is in `known`.
-    fn scan_jars(dir: &Path, known: &HashSet<String>) -> Self {
+    /// Like `scan`, skipping jars whose lower-cased file name is in `known`:
+    /// with `file_names` of an earlier scan, only jars that appeared since.
+    pub(crate) fn scan_jars(dir: &Path, known: &HashSet<String>) -> Self {
         use rayon::prelude::*;
 
         let mut index = Self::default();
@@ -881,12 +882,6 @@ impl InstalledModIndex {
             index.merge(Self::scan(dir));
         }
         index
-    }
-
-    /// Jars that appeared in `dir` since this index was built (for example
-    /// published by a concurrent install), indexed like `scan` does.
-    pub(crate) fn new_jars_in(&self, dir: &Path) -> Self {
-        Self::scan_jars(dir, &self.file_names())
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
