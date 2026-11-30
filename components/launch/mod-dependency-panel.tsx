@@ -94,8 +94,12 @@ export function ModDependencyPanel() {
   const [downloadResults, setDownloadResults] = useState<Record<string, { success: boolean; message: string; source: string }>>({});
   const [batchDownloading, setBatchDownloading] = useState(false);
 
+  // Until the instance scan finishes, the selected instance (and with it the
+  // Minecraft version and loader) is not known for the current game directory.
+  const actionsBlocked = !instanceDir || instanceLoading;
+
   const runAnalysis = useCallback(async (useDeep = false) => {
-    if (!instanceDir) return;
+    if (!instanceDir || instanceLoading) return;
     setLoading(true);
     if (useDeep) setDeepAnalyzing(true);
     try {
@@ -117,7 +121,7 @@ export function ModDependencyPanel() {
       setLoading(false);
       setDeepAnalyzing(false);
     }
-  }, [instanceDir, selectedInstance, config]);
+  }, [instanceDir, instanceLoading, selectedInstance, config]);
 
   const refreshLoaderReport = useCallback(async () => {
     if (!instanceDir) return;
@@ -174,22 +178,17 @@ export function ModDependencyPanel() {
     }
   }, [instanceDir]);
 
+  // The `auto_download_with_dependencies` handlers do not check for an installed
+  // mod first: the backend does, and it still completes the dependencies an
+  // earlier attempt failed to download.
   const handleDownloadLoaderError = async (err: LoaderDependencyError) => {
-    if (!instanceDir) return;
+    if (actionsBlocked) return;
     const key = `loader_${err.mod_id}`;
     setDownloadResults((prev) => {
       const u = { ...prev };
       delete u[key];
       return u;
     });
-
-    const alreadyInstalled = await fastCheckModExists(err.mod_id);
-    if (alreadyInstalled) {
-      markImmediatePass(key, err.mod_id);
-      setTimeout(() => runAnalysis(isDeepAnalysis), 600);
-      setTimeout(refreshLoaderReport, 1000);
-      return;
-    }
 
     setDownloadingMods((prev) => ({ ...prev, [key]: "pending" }));
     try {
@@ -225,7 +224,7 @@ export function ModDependencyPanel() {
   };
 
   const handleBatchDownloadLoaderErrors = async () => {
-    if (!instanceDir || !loaderReport?.errors.length) return;
+    if (actionsBlocked || !loaderReport?.errors.length) return;
     setBatchDownloading(true);
     const ids: string[] = loaderReport.errors
       .map((e) => e.mod_id)
@@ -234,15 +233,6 @@ export function ModDependencyPanel() {
     const allResults: Record<string, { success: boolean; message: string; source: string }> = {};
     for (const mid of deduped) {
       const key = `loader_${mid}`;
-      const alreadyInstalled = await fastCheckModExists(mid);
-      if (alreadyInstalled) {
-        allResults[key] = {
-          success: true,
-          message: `模组已存在，通过校验 (${mid})`,
-          source: "fastcheck",
-        };
-        continue;
-      }
       setDownloadingMods((prev) => ({ ...prev, [key]: "pending" }));
       try {
         const results = await invoke<any[]>("auto_download_with_dependencies", {
@@ -278,7 +268,7 @@ export function ModDependencyPanel() {
   };
 
   const handleDownloadSingle = async (modId: string) => {
-    if (!instanceDir) return;
+    if (actionsBlocked) return;
     setDownloadResults((prev) => {
       const updated = { ...prev };
       delete updated[modId];
@@ -329,14 +319,7 @@ export function ModDependencyPanel() {
   };
 
   const handleDownloadWithDeps = async (modId: string) => {
-    if (!instanceDir) return;
-    const alreadyInstalled = await fastCheckModExists(modId);
-    if (alreadyInstalled) {
-      markImmediatePass(modId, modId);
-      setTimeout(() => runAnalysis(isDeepAnalysis), 600);
-      setTimeout(refreshLoaderReport, 1000);
-      return;
-    }
+    if (actionsBlocked) return;
     setDownloadingMods((prev) => ({ ...prev, [modId]: "pending" }));
     try {
       const results = await invoke<any[]>("auto_download_with_dependencies", {
@@ -366,21 +349,12 @@ export function ModDependencyPanel() {
   };
 
   const handleBatchDownload = async () => {
-    if (!instanceDir || !analysis?.missing_dependencies.length) return;
+    if (actionsBlocked || !analysis?.missing_dependencies.length) return;
     setBatchDownloading(true);
     const missingIds = analysis.missing_dependencies.map((d) => d.mod_id);
     try {
       const allResults: Record<string, { success: boolean; message: string; source: string }> = {};
       for (const mid of missingIds) {
-        const alreadyInstalled = await fastCheckModExists(mid);
-        if (alreadyInstalled) {
-          allResults[mid] = {
-            success: true,
-            message: `模组已存在，通过校验 (${mid})`,
-            source: "fastcheck",
-          };
-          continue;
-        }
         setDownloadingMods((prev) => ({ ...prev, [mid]: "pending" }));
         try {
           const results = await invoke<any[]>("auto_download_with_dependencies", {
@@ -444,7 +418,7 @@ export function ModDependencyPanel() {
             variant="outline"
             size="sm"
             onClick={() => runAnalysis(true)}
-            disabled={deepAnalyzing}
+            disabled={deepAnalyzing || actionsBlocked}
             className="h-7 text-xs"
           >
             <AlertTriangle className="size-3 mr-1" />
@@ -455,7 +429,7 @@ export function ModDependencyPanel() {
             size="sm"
             className="h-7 w-7 p-0"
             onClick={() => runAnalysis(false)}
-            disabled={loading}
+            disabled={loading || actionsBlocked}
           >
             <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
           </Button>
@@ -502,7 +476,7 @@ export function ModDependencyPanel() {
                     <Button
                       size="sm"
                       onClick={handleBatchDownloadLoaderErrors}
-                      disabled={batchDownloading}
+                      disabled={batchDownloading || actionsBlocked}
                       className="h-6 text-[11px] bg-destructive hover:bg-destructive/90 text-white"
                     >
                       {batchDownloading ? (
@@ -557,7 +531,7 @@ export function ModDependencyPanel() {
                                 variant="outline"
                                 className="h-5 text-[10px] px-2 border-destructive/40 text-destructive hover:bg-destructive/10"
                                 onClick={() => handleDownloadLoaderError(err)}
-                                disabled={isDL || !!result}
+                                disabled={isDL || !!result || actionsBlocked}
                                 title="根据日志里报告的模组ID搜索安装（含依赖链）"
                               >
                                 {isDL ? (
@@ -595,7 +569,7 @@ export function ModDependencyPanel() {
                   <Button
                     size="sm"
                     onClick={handleBatchDownload}
-                    disabled={batchDownloading}
+                    disabled={batchDownloading || actionsBlocked}
                     className="h-6 text-xs bg-amber-600 hover:bg-amber-600/90 text-white"
                   >
                     {batchDownloading ? (
@@ -637,7 +611,7 @@ export function ModDependencyPanel() {
                               variant="outline"
                               className="h-5 text-[10px] px-2"
                               onClick={() => handleDownloadWithDeps(dep.mod_id)}
-                              disabled={isDL || !!result}
+                              disabled={isDL || !!result || actionsBlocked}
                             >
                               {isDL ? (
                                 <RefreshCw className="size-2.5 animate-spin" />
@@ -650,7 +624,7 @@ export function ModDependencyPanel() {
                               variant="ghost"
                               className="h-5 text-[10px] px-1"
                               onClick={() => handleDownloadSingle(dep.mod_id)}
-                              disabled={isDL || !!result}
+                              disabled={isDL || !!result || actionsBlocked}
                             >
                               {t("launch.modDeps.single")}
                             </Button>
@@ -686,7 +660,7 @@ export function ModDependencyPanel() {
                             variant="outline"
                             className="h-5 text-[10px] px-2 shrink-0"
                             onClick={() => handleDownloadSingle(dep.mod_id)}
-                            disabled={isUpdating || !!result}
+                            disabled={isUpdating || !!result || actionsBlocked}
                           >
                             {isUpdating ? (
                               <RefreshCw className="size-2.5 animate-spin" />
