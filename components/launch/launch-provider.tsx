@@ -10,7 +10,9 @@ import React, {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { useAccountContext } from "@/components/accounts/account-provider";
+import type { GameDirectoryResolution } from "@/hooks/use-instance-path";
 import { isTauriRuntime } from "@/lib/tauri-runtime";
 import { log4jParser } from "@/components/launch/log4j-progress-parser";
 import { useI18n } from "@/components/i18n/use-i18n";
@@ -406,6 +408,36 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
           ? selectedProfile.yggdrasilUrl || merged.yggdrasilApi || ""
           : "";
 
+        // 首次启动判定为“未知隔离”时先问一次再定 gameDir：
+        // 猜错会让玩家看到存档、设置“全没了” (PR #106 cqw-acq important 1)
+        const resolution = await invoke<GameDirectoryResolution>(
+          "resolve_game_directory_cmd",
+          {
+            minecraftPath: merged.minecraftPath,
+            versionName: merged.versionName || "",
+            loadType: merged.loadType || "0",
+            loadName: merged.loadName || "",
+          }
+        );
+        if (resolution.needsConfirm) {
+          const useIsolation = await ask(
+            `版本「${resolution.name}」的目录里有存档 / 设置等内容，但启动器没有记录它是否开启版本隔离。\n\n` +
+              `· 按“版本隔离”启动：游戏读 ${resolution.name} 自己的目录；\n` +
+              `· 按“不隔离”启动：游戏读 .minecraft 根目录（和以前一样，世界列表不会变空）。\n\n` +
+              `要按“版本隔离”启动吗？`,
+            { title: "版本隔离确认", kind: "warning" }
+          );
+          await invoke("set_instance_isolation_cmd", {
+            minecraftPath: merged.minecraftPath,
+            name: resolution.name,
+            isolated: useIsolation,
+          });
+          addLog(
+            "info",
+            `版本隔离：${resolution.name} 已设为${useIsolation ? "隔离" : "不隔离"}`
+          );
+        }
+
         const result = await invoke<string>("launch_game", {
           minecraftPath: merged.minecraftPath,
           javaPath: merged.javaPath,
@@ -484,6 +516,8 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       return await invoke<string>("export_launch_report", {
         minecraftPath: config.minecraftPath,
         versionName: config.versionName,
+        loadType: config.loadType || "0",
+        loadName: config.loadName || "",
         launchParameters: lastCommandArgs ?? "",
         accountType: selectedProfile?.authType ?? "offline",
         reportJson,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useLaunchContext } from "@/components/launch/launch-provider";
 import { useInstances } from "@/hooks/use-instances";
@@ -29,9 +29,25 @@ function ensureInstanceDirs(instanceDir: string): Promise<void> {
   return request;
 }
 
+/** 后端 resolve_game_directory_cmd 的返回 */
+export interface GameDirectoryResolution {
+  dir: string;
+  isolation: "isolated" | "shared" | "unknown";
+  name: string;
+  needsConfirm: boolean;
+}
+
+type Resolution = GameDirectoryResolution & { key: string };
+
 export interface InstancePathInfo {
-  /** <minecraftPath>/versions/<name>，无实例时为 undefined */
+  /** 实际游戏目录：隔离时是 <minecraftPath>/versions/<name>，否则是 .minecraft 根目录；解析完成前为 undefined */
   instanceDir: string | undefined;
+  /** 隔离状态：isolated / shared / unknown（unknown 表示没有显式标记） */
+  isolation: "isolated" | "shared" | "unknown" | undefined;
+  /** 目录是否已经解析完成（未完成时不要把 instanceDir 当真实路径用） */
+  resolved: boolean;
+  /** 需要用户在启动前确认一次隔离方式 */
+  needsConfirm: boolean;
   /** 当前选中的实例（仅当启动配置中确实选中且能匹配到已安装实例时才非空） */
   selectedInstance: InstanceData | null;
   /** 实例文件夹名（用于拼接子目录） */
@@ -109,10 +125,49 @@ export function useInstancePath(): InstancePathInfo {
     ?? (config.loadName || undefined)
     ?? (config.versionName || undefined);
 
-  // 构建实例目录
-  const instanceDir = config.minecraftPath && instanceFolderName
-    ? `${config.minecraftPath}/versions/${instanceFolderName}`
-    : undefined;
+  // 实际游戏目录由后端统一判定（显式隔离标记），页面和启动侧共用同一份输入，
+  // 避免两边各自按名字拼路径、指向不同目录 (PR #106 cqw-acq important 3)
+  const [resolution, setResolution] = useState<Resolution | null>(null);
+
+  const resolveKey = [
+    config.minecraftPath,
+    config.versionName,
+    config.loadType,
+    config.loadName,
+  ].join("|");
+
+  // 只有输入完全匹配的解析结果才算数；解析完成前 instanceDir 保持 undefined，
+  // 避免把文件写进占位目录 (PR #106 cqw-acq nit 1 / nit 2)
+  const current = resolution && resolution.key === resolveKey ? resolution : null;
+  const instanceDir = current?.dir;
+
+  useEffect(() => {
+    if (!config.minecraftPath) return;
+    let cancelled = false;
+    invoke<GameDirectoryResolution>("resolve_game_directory_cmd", {
+      minecraftPath: config.minecraftPath,
+      versionName: config.versionName || "",
+      loadType: config.loadType || "0",
+      loadName: config.loadName || "",
+    })
+      .then((result) => {
+        if (!cancelled) {
+          setResolution(result ? { key: resolveKey, ...result } : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setResolution(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    resolveKey,
+    config.minecraftPath,
+    config.versionName,
+    config.loadType,
+    config.loadName,
+  ]);
 
   useEffect(() => {
     // 等待扫描确认实例后再创建标准目录；否则首页与目标页面会在路由
@@ -126,6 +181,9 @@ export function useInstancePath(): InstancePathInfo {
 
   return {
     instanceDir,
+    isolation: current?.isolation,
+    resolved: !!current,
+    needsConfirm: current?.needsConfirm ?? false,
     selectedInstance,
     instanceFolderName,
     minecraftPath: config.minecraftPath,
