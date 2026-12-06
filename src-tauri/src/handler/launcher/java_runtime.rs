@@ -275,12 +275,65 @@ pub(super) fn select_x86_64_java_if_needed(
     }
 }
 
+/// 自动切换 Java 时是否跳过只含 x86_64 的 Java：只在 Apple Silicon 上跳过，
+/// 否则带 arm64 natives 的版本（1.19+）会被悄悄放到 Rosetta 2 下运行。
+fn skips_x86_64_only_java(os: &str, arch: &str) -> bool {
+    os == "macos" && arch == "aarch64"
+}
+
+/// 第一个大版本匹配的候选；`skip_x86_64_only` 时跳过只含 x86_64 的 Java。
+fn pick_auto_switch_java(
+    candidates: &[JavaCandidate],
+    major: u32,
+    skip_x86_64_only: bool,
+) -> Option<usize> {
+    candidates
+        .iter()
+        .position(|c| c.major == major && !(skip_x86_64_only && c.x86_64_only))
+}
+
+/// 版本 Java 不匹配时自动切换到的已安装 Java（替代直接调用
+/// `java_scanner::find_java_by_major_version`）。
+///
+/// Apple Silicon 上不会选中只含 x86_64 的 Java（例如为旧版本下载的
+/// `<runtime>-mac-os`）；找不到合适的就返回 None，由原流程下载本机架构的运行时。
+/// 其它平台与 `find_java_by_major_version` 完全相同。用户在设置里配置的 Java
+/// 大版本匹配时根本不会走到这里，因此不受影响。
+pub(super) fn find_java_for_auto_switch(
+    major: u32,
+) -> Option<crate::handler::java_scanner::JavaInstallation> {
+    let first = crate::handler::java_scanner::find_java_by_major_version(major);
+    if !skips_x86_64_only_java(std::env::consts::OS, std::env::consts::ARCH) {
+        return first;
+    }
+    let mut installations = vec![first?];
+    let to_candidate = |inst: &crate::handler::java_scanner::JavaInstallation| JavaCandidate {
+        path: inst.path.clone(),
+        major: u32::try_from(inst.major_version).unwrap_or(0),
+        x86_64_only: is_x86_64_only_executable(std::path::Path::new(&inst.path)),
+    };
+    if to_candidate(&installations[0]).x86_64_only {
+        println!(
+            "[启动器] 跳过只含 x86_64 的 Java: {}，继续查找本机架构的 Java {}",
+            installations[0].path, major
+        );
+        // 本函数在 spawn_blocking 线程中执行，可以阻塞等待扫描结果。
+        if let Ok(found) = tauri::async_runtime::block_on(
+            crate::handler::java_scanner::search_java_installations(),
+        ) {
+            installations.extend(found);
+        }
+    }
+    let candidates: Vec<JavaCandidate> = installations.iter().map(to_candidate).collect();
+    pick_auto_switch_java(&candidates, major, true).map(|i| installations.swap_remove(i))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         get_java_major_version, is_x86_64_only_executable, macho_cpu_types,
-        major_version_to_runtime_name, plan_legacy_java, JavaCandidate, LegacyJavaPlan,
-        CPU_TYPE_ARM64, CPU_TYPE_X86_64,
+        major_version_to_runtime_name, pick_auto_switch_java, plan_legacy_java,
+        skips_x86_64_only_java, JavaCandidate, LegacyJavaPlan, CPU_TYPE_ARM64, CPU_TYPE_X86_64,
     };
 
     #[test]
@@ -403,6 +456,54 @@ mod tests {
             plan_legacy_java(true, true, 12, &[]),
             LegacyJavaPlan::NoRuntime
         );
+    }
+
+    #[test]
+    fn apple_silicon_auto_switch_skips_x86_64_only_java() {
+        assert!(skips_x86_64_only_java("macos", "aarch64"));
+        // 启动器下载目录里为旧版本准备的 x86_64 Java 17 排在前面
+        let candidates = [
+            candidate(
+                "/RTLauncher/java/java-runtime-gamma-mac-os/bin/java",
+                17,
+                true,
+            ),
+            candidate(
+                "/Library/Java/JavaVirtualMachines/zulu-17/bin/java",
+                17,
+                false,
+            ),
+        ];
+        assert_eq!(pick_auto_switch_java(&candidates, 17, true), Some(1));
+        // universal（含 arm64）的 Java 以 arm64 运行，照常可用
+        let universal = [candidate("/usr/bin/java", 17, false)];
+        assert_eq!(pick_auto_switch_java(&universal, 17, true), Some(0));
+    }
+
+    #[test]
+    fn apple_silicon_auto_switch_falls_back_to_native_download() {
+        // 只有 x86_64 的 Java 17：不自动切换，交给原流程下载本机架构的运行时
+        let x64_only = [candidate("/x64/java-17/bin/java", 17, true)];
+        assert_eq!(pick_auto_switch_java(&x64_only, 17, true), None);
+    }
+
+    #[test]
+    fn auto_switch_is_unchanged_on_other_platforms() {
+        for (os, arch) in [
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+            ("windows", "aarch64"),
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+        ] {
+            assert!(!skips_x86_64_only_java(os, arch), "{} {}", os, arch);
+        }
+        let candidates = [
+            candidate("/x64/java-17/bin/java", 17, true),
+            candidate("/arm64/java-17/bin/java", 17, false),
+        ];
+        assert_eq!(pick_auto_switch_java(&candidates, 17, false), Some(0));
+        assert_eq!(pick_auto_switch_java(&candidates, 21, false), None);
     }
 
     #[test]

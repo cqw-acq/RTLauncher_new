@@ -225,7 +225,7 @@ fn select_java_for_launch(
         "[启动器] Java 版本不匹配（需要 {}），正在搜索匹配的 Java 安装...",
         major
     );
-    if let Some(matched) = crate::handler::java_scanner::find_java_by_major_version(major) {
+    if let Some(matched) = java_runtime::find_java_for_auto_switch(major) {
         println!(
             "[启动器] 已自动切换到匹配的 Java: {} (版本 {})",
             matched.path, matched.version
