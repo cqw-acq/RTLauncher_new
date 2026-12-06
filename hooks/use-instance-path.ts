@@ -4,19 +4,14 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useLaunchContext } from "@/components/launch/launch-provider";
 import { useInstances } from "@/hooks/use-instances";
+import {
+  currentIsolationRevision,
+  subscribeIsolationChanged,
+} from "@/hooks/instance-path-events";
 import type { InstanceData } from "@/types";
 
 const ensuredInstanceDirs = new Set<string>();
 const pendingInstanceDirEnsures = new Map<string, Promise<void>>();
-
-let isolationRevision = 0;
-const isolationListeners = new Set<() => void>();
-
-/** 隔离标记变更后，通知所有已挂载的 useInstancePath 重新解析目录 */
-export function notifyIsolationChanged(): void {
-  isolationRevision += 1;
-  isolationListeners.forEach((listener) => listener());
-}
 
 function ensureInstanceDirs(instanceDir: string): Promise<void> {
   if (ensuredInstanceDirs.has(instanceDir)) {
@@ -55,6 +50,8 @@ export interface InstancePathInfo {
   isolation: "isolated" | "shared" | "unknown" | undefined;
   /** 目录是否已经解析完成（未完成时不要把 instanceDir 当真实路径用） */
   resolved: boolean;
+  /** 解析目录时的错误（成功或未选版本时为 null） */
+  resolveError: string | null;
   /** 需要用户在启动前确认一次隔离方式 */
   needsConfirm: boolean;
   /** 当前选中的实例（仅当启动配置中确实选中且能匹配到已安装实例时才非空） */
@@ -139,16 +136,14 @@ export function useInstancePath(): InstancePathInfo {
   const [resolution, setResolution] = useState<Resolution | null>(null);
 
   // 隔离标记变化后要重新解析，否则已挂载的页面会一直读旧目录
-  // (PR #106 CodeRabbit)
-  const [revision, setRevision] = useState(isolationRevision);
+  // (PR #106 cqw-acq nit 4)
+  const [revision, setRevision] = useState(currentIsolationRevision);
 
-  useEffect(() => {
-    const listener = () => setRevision(isolationRevision);
-    isolationListeners.add(listener);
-    return () => {
-      isolationListeners.delete(listener);
-    };
-  }, []);
+  useEffect(() => subscribeIsolationChanged(() => setRevision(currentIsolationRevision())), []);
+
+  // 没有选中版本时不要去问后端：否则会拿到 .minecraft 根目录，
+  // 资源页会直接列出并操作根目录的内容 (PR #106 cqw-acq nit 5)
+  const hasVersion = Boolean(config.versionName || config.loadName);
 
   const resolveKey = [
     config.minecraftPath,
@@ -163,8 +158,11 @@ export function useInstancePath(): InstancePathInfo {
   const current = resolution && resolution.key === resolveKey ? resolution : null;
   const instanceDir = current?.dir;
 
+  const [resolveError, setResolveError] = useState<{ key: string; message: string } | null>(null);
+  const currentError = resolveError?.key === resolveKey ? resolveError.message : null;
+
   useEffect(() => {
-    if (!config.minecraftPath) return;
+    if (!config.minecraftPath || !hasVersion) return;
     let cancelled = false;
     invoke<GameDirectoryResolution>("resolve_game_directory_cmd", {
       minecraftPath: config.minecraftPath,
@@ -173,19 +171,22 @@ export function useInstancePath(): InstancePathInfo {
       loadName: config.loadName || "",
     })
       .then((result) => {
-        if (!cancelled) {
-          setResolution(result ? { key: resolveKey, ...result } : null);
-        }
+        if (cancelled) return;
+        setResolveError(null);
+        setResolution(result ? { key: resolveKey, ...result } : null);
       })
-      .catch(() => {
-        if (!cancelled) setResolution(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setResolution(null);
+          setResolveError({ key: resolveKey, message: String(err) });
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [
     resolveKey,
-    revision,
+    hasVersion,
     config.minecraftPath,
     config.versionName,
     config.loadType,
@@ -205,7 +206,10 @@ export function useInstancePath(): InstancePathInfo {
   return {
     instanceDir,
     isolation: current?.isolation,
-    resolved: !!current,
+    // 没选版本时不需要解析，算已完成，页面照旧提示「请先选择实例」；
+    // 解析失败也算结束，避免页面一直转圈 (PR #106 cqw-acq nit 6)
+    resolved: !hasVersion || !!current || !!currentError,
+    resolveError: currentError,
     needsConfirm: current?.needsConfirm ?? false,
     selectedInstance,
     instanceFolderName,

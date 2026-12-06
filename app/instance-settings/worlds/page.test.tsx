@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@/hooks/use-instance-path", () => ({
   useInstancePath: () => ({
     instanceDir: "/minecraft/versions/example",
+    resolved: true,
     selectedInstance: {
       name: "example",
       minecraft_version: "1.21.1",

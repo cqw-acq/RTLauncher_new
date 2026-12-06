@@ -790,73 +790,64 @@ fn read_rtl_isolation(version_dir: &Path) -> Option<IsolationState> {
     }
 }
 
-/// 读取 ini / cfg 风格文件里的 `key=value`（大小写不敏感），返回所有匹配值
-fn read_ini_values(path: &Path, wanted: &str) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let content = String::from_utf8_lossy(&bytes);
-    let mut values = Vec::new();
+/// 读取 PCL2 的 ini：`键:值`，第一个 `:` 拆分，没有段名（ModBase.vb 的 IniGetContent）
+fn read_pcl2_ini(path: &Path, wanted: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
     for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty()
-            || line.starts_with('[')
-            || line.starts_with(';')
-            || line.starts_with('#')
-        {
-            continue;
-        }
-        let Some(eq) = line.find('=') else { continue };
-        if line[..eq].trim().eq_ignore_ascii_case(wanted) {
-            values.push(line[eq + 1..].trim().to_string());
+        let Some(idx) = line.find(':') else { continue };
+        if line[..idx].trim().eq_ignore_ascii_case(wanted) {
+            return Some(line[idx + 1..].trim().to_string());
         }
     }
-    values
+    None
 }
 
 /// 读取 PCL2 的版本隔离配置：`versions/<name>/PCL/Setup.ini`。
 ///
 /// 2.9.x 存的是布尔 `VersionArgumentIndieV2`；更早的版本存
 /// `VersionArgumentIndie`，取值 0 = 跟随全局、1 = 隔离、2 = 共享，**不是布尔**。
-/// 认不出来的取值一律返回 `None`，交给首次确认兜底 (PR #106 CodeRabbit)。
+/// 认不出来的取值一律返回 `None`，交给首次确认兜底
+/// (PR #106 cqw-acq important 1)。
 fn read_pcl2_isolation(version_dir: &Path) -> Option<IsolationState> {
     let setup_ini = version_dir.join("PCL").join("Setup.ini");
 
-    let v2 = read_ini_values(&setup_ini, "VersionArgumentIndieV2")
-        .into_iter()
-        .next()
-        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+    if let Some(value) = read_pcl2_ini(&setup_ini, "VersionArgumentIndieV2") {
+        if let Some(state) = match value.to_ascii_lowercase().as_str() {
             "true" | "1" => Some(IsolationState::Isolated),
             "false" | "0" => Some(IsolationState::Shared),
             _ => None,
-        });
-    if v2.is_some() {
-        return v2;
+        } {
+            return Some(state);
+        }
     }
 
-    read_ini_values(&setup_ini, "VersionArgumentIndie")
-        .into_iter()
-        .next()
-        .and_then(|value| match value.as_str() {
-            "1" => Some(IsolationState::Isolated),
-            "2" => Some(IsolationState::Shared),
-            _ => None,
-        })
+    read_pcl2_ini(&setup_ini, "VersionArgumentIndie").and_then(|value| match value.as_str() {
+        "1" => Some(IsolationState::Isolated),
+        "2" => Some(IsolationState::Shared),
+        // 0 = 跟随 PCL 的全局设置，不替用户决定
+        _ => None,
+    })
 }
 
-/// 读取 HMCL 3 的每版本设置：`versions/<name>/hmclversion.cfg` 的 `gameDirType`。
+/// 读取 HMCL 3 的每版本设置：`versions/<name>/hmclversion.cfg`（JSON）。
 ///
-/// `version` / `custom` 都不读根目录；只有 `global`（或认不出来的值）返回
-/// `None`，交给首次确认 (PR #106 CodeRabbit)。
+/// `gameDirType` 是枚举序号：0 = 根目录、1 = 版本目录、2 = 自定义目录；
+/// `usesGlobal` 为 true 时这一整份设置都不生效，跟随全局
+/// (PR #106 cqw-acq important 3)。
 fn read_hmcl_isolation(version_dir: &Path) -> Option<IsolationState> {
-    read_ini_values(&version_dir.join("hmclversion.cfg"), "gameDirType")
-        .into_iter()
-        .next()
-        .and_then(|value| match value.to_ascii_lowercase().as_str() {
-            "version" | "1" => Some(IsolationState::Isolated),
-            "custom" | "2" => Some(IsolationState::Isolated),
-            _ => None,
-        })
+    let content = std::fs::read_to_string(version_dir.join("hmclversion.cfg")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+
+    if json.get("usesGlobal").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+
+    match json.get("gameDirType").and_then(|v| v.as_i64()) {
+        Some(0) => Some(IsolationState::Shared),
+        Some(1) => Some(IsolationState::Isolated),
+        // 自定义目录：既不一定是实例目录，也不一定是根目录，交给确认
+        _ => None,
+    }
 }
 
 /// 判定某个版本目录的隔离状态：只认显式标记，不做内容推断
@@ -879,15 +870,26 @@ fn has_meaningful_entries(dir: &Path) -> bool {
     })
 }
 
+/// options.txt 里除了 `lang:` 之外是否还有别的内容。
+///
+/// RTL 安装原版时会写入只有一行 `lang:zh_cn` 的 options.txt（`ensure_options_lang`），
+/// 那不是用户数据，不能拿来当“目录里有设置”的证据
+/// (PR #106 cqw-acq important 2)。
+fn options_has_real_content(path: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    content
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.trim().starts_with("lang:"))
+}
+
 /// 版本目录里是否有需要用户确认的内容。
 ///
 /// 故意不看 `mods`：Fabric API 的安装暂存会留在原版目录里
 /// (PR #106 cqw-acq important 2)，拿它当证据会误判。
 pub(super) fn instance_dir_has_content(version_dir: &Path) -> bool {
-    let options_has_content = std::fs::read_to_string(version_dir.join("options.txt"))
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    options_has_content
+    options_has_real_content(&version_dir.join("options.txt"))
         || ["logs", "shaderpacks", "resourcepacks", "saves"]
             .iter()
             .any(|sub| has_meaningful_entries(&version_dir.join(sub)))
@@ -3084,15 +3086,15 @@ mod isolation_tests {
         fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
 
         // 1 = 隔离
-        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndie=1\n").unwrap();
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndie:1\r\n").unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
 
         // 2 = 共享
-        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndie=2\n").unwrap();
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndie:2\r\n").unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
 
         // 0 = 跟随全局，不替用户决定：按“未知”处理，交给首次确认
-        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndie=0\n").unwrap();
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndie:0\r\n").unwrap();
         assert_eq!(
             detect_instance_isolation(&version_dir),
             IsolationState::Unknown
@@ -3106,16 +3108,16 @@ mod isolation_tests {
         let setup_ini = version_dir.join("PCL").join("Setup.ini");
         fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
 
-        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndieV2=True\n").unwrap();
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndieV2:True\r\n").unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
 
-        fs::write(&setup_ini, "[Setup]\nVersionArgumentIndieV2=False\n").unwrap();
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndieV2:False\r\n").unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
 
         // 两个键同时存在时 V2 优先
         fs::write(
             &setup_ini,
-            "[Setup]\nVersionArgumentIndie=1\nVersionArgumentIndieV2=False\n",
+            "State:0\r\nVersionArgumentIndie:1\r\nVersionArgumentIndieV2:False\r\n",
         )
         .unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
@@ -3126,11 +3128,27 @@ mod isolation_tests {
         let (root, version_dir) = fixture("1.20.1");
         let cfg = version_dir.join("hmclversion.cfg");
 
-        fs::write(&cfg, "gameDirType=version\n").unwrap();
+        // 1 = VERSION_FOLDER
+        fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 1}"#).unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
 
-        fs::write(&cfg, "gameDirType=global\n").unwrap();
+        // 0 = ROOT_FOLDER
+        fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 0}"#).unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+
+        // 2 = CUSTOM：目录由 gameDir 决定，交确认
+        fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 2}"#).unwrap();
+        assert_eq!(
+            detect_instance_isolation(&version_dir),
+            IsolationState::Unknown
+        );
+
+        // usesGlobal = true 时整份设置不生效
+        fs::write(&cfg, r#"{"usesGlobal": true, "gameDirType": 1}"#).unwrap();
+        assert_eq!(
+            detect_instance_isolation(&version_dir),
+            IsolationState::Unknown
+        );
     }
 
     #[test]
@@ -3158,12 +3176,21 @@ mod isolation_tests {
     }
 
     #[test]
+    fn rtl_installed_options_with_only_lang_is_not_content() {
+        // RTL 装原版时会写只有一行的 options.txt（ensure_options_lang），
+        // 不能因此判定“目录里有设置”
+        let (_root, version_dir) = fixture("1.21.1");
+        fs::write(version_dir.join("options.txt"), "lang:zh_cn\n").unwrap();
+        assert!(!instance_dir_has_content(&version_dir));
+    }
+
+    #[test]
     fn unknown_with_content_needs_confirmation() {
         let (_root, version_dir) = fixture("1.20.1");
         assert_eq!(detect_instance_isolation(&version_dir), IsolationState::Unknown);
         assert!(!instance_dir_has_content(&version_dir));
 
-        fs::write(version_dir.join("options.txt"), "lang:en_us\n").unwrap();
+        fs::write(version_dir.join("options.txt"), "lang:en_us\nfov:0.5\n").unwrap();
         assert!(instance_dir_has_content(&version_dir));
     }
 

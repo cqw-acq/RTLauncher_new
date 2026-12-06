@@ -189,7 +189,11 @@
       "gameLaunched": "Game launched!",
       "launchFailed": "Launch failed",
       "isolationConfirmTitle": "Version isolation",
-      "isolationConfirmMessage": "The folder for \"{instance}\" contains saves or settings, but the launcher has no record of whether this version is isolated.\n\nIsolated: the game reads this version's own folder;\nNot isolated: the game reads the .minecraft root (same as before, so the world list stays).\n\nStart in isolated mode?",
+      "isolationConfirmMessage": "The folder for \"{instance}\" contains saves or settings, but the launcher has no record of whether this version is isolated.\n\nIsolated: the game reads this version's own folder;\nRoot folder: the game reads the .minecraft root (same as before, so the world list stays).",
+      "isolationUseIsolated": "Isolated",
+      "isolationUseRoot": "Root folder",
+      "isolationCancel": "Cancel launch",
+      "isolationCancelled": "Launch cancelled, isolation not recorded",
       "isolationSetIsolated": "Version isolation: {instance} is now isolated",
       "isolationSetShared": "Version isolation: {instance} is now not isolated"
     },

@@ -10,10 +10,13 @@ import React, {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ask } from "@tauri-apps/plugin-dialog";
 import { useAccountContext } from "@/components/accounts/account-provider";
 import type { GameDirectoryResolution } from "@/hooks/use-instance-path";
-import { notifyIsolationChanged } from "@/hooks/use-instance-path";
+import { notifyIsolationChanged } from "@/hooks/instance-path-events";
+import {
+  IsolationConfirmDialog,
+  type IsolationChoice,
+} from "@/components/launch/isolation-confirm-dialog";
 import { isTauriRuntime } from "@/lib/tauri-runtime";
 import { log4jParser } from "@/components/launch/log4j-progress-parser";
 import { useI18n } from "@/components/i18n/use-i18n";
@@ -116,6 +119,22 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
   const [lastExitCode, setLastExitCode] = useState<number | null>(null);
   const logIdRef = useRef(0);
   const gameFullyStartedRef = useRef(false);
+  const isolationPromptRef = useRef<((choice: IsolationChoice) => void) | null>(null);
+  const [isolationPrompt, setIsolationPrompt] = useState<string | null>(null);
+
+  /** 弹窗等待用户选隔离方式，取消时返回 "cancel" */
+  const askIsolation = useCallback((instanceName: string) => {
+    setIsolationPrompt(instanceName);
+    return new Promise<IsolationChoice>((resolve) => {
+      isolationPromptRef.current = resolve;
+    });
+  }, []);
+
+  const handleIsolationChoice = useCallback((choice: IsolationChoice) => {
+    setIsolationPrompt(null);
+    isolationPromptRef.current?.(choice);
+    isolationPromptRef.current = null;
+  }, []);
 
 
   // 本地配置先恢复，使首屏不必等待原生 I/O；原生路径查询完成后再无缝合并。
@@ -421,15 +440,14 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
           }
         );
         if (resolution.needsConfirm) {
-          const useIsolation = await ask(
-            t("launch.provider.isolationConfirmMessage", {
-              instance: resolution.name,
-            }),
-            {
-              title: t("launch.provider.isolationConfirmTitle"),
-              kind: "warning",
-            }
-          );
+          const choice = await askIsolation(resolution.name);
+          if (choice === "cancel") {
+            // 不写标记，也不启动；下次还会再问
+            setStatus("idle");
+            addLog("info", t("launch.provider.isolationCancelled"));
+            return;
+          }
+          const useIsolation = choice === "isolated";
           await invoke("set_instance_isolation_cmd", {
             minecraftPath: merged.minecraftPath,
             name: resolution.name,
@@ -485,7 +503,7 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         addLog("error", `${t("launch.provider.launchFailed")}: ${msg}`);
       }
     },
-    [config, selectedProfile, addLog, t]
+    [config, selectedProfile, addLog, t, askIsolation]
   );
 
   const generateReport = useCallback<() => LaunchAnalysisReport>(
@@ -562,6 +580,11 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
+      <IsolationConfirmDialog
+        open={isolationPrompt !== null}
+        instanceName={isolationPrompt ?? ""}
+        onChoose={handleIsolationChoice}
+      />
     </LaunchContext.Provider>
   );
 }
