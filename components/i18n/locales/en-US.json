@@ -194,6 +194,8 @@
       "isolationUseRoot": "Root folder",
       "isolationCancel": "Cancel launch",
       "isolationCancelled": "Launch cancelled, isolation not recorded",
+      "isolationPromptBusy": "A previous launch is still waiting for the isolation choice; this launch was ignored",
+      "launchCancelledBeforeStart": "Cancelled before launch",
       "isolationSetIsolated": "Version isolation: {instance} is now isolated",
       "isolationSetShared": "Version isolation: {instance} is now not isolated"
     },

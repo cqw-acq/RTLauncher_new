@@ -36,7 +36,7 @@ function ensureInstanceDirs(instanceDir: string): Promise<void> {
 /** 后端 resolve_game_directory_cmd 的返回 */
 export interface GameDirectoryResolution {
   dir: string;
-  isolation: "isolated" | "shared" | "unknown";
+  isolation: "isolated" | "shared" | "confirm" | "unknown";
   name: string;
   needsConfirm: boolean;
 }
@@ -46,8 +46,8 @@ type Resolution = GameDirectoryResolution & { key: string };
 export interface InstancePathInfo {
   /** 实际游戏目录：隔离时是 <minecraftPath>/versions/<name>，否则是 .minecraft 根目录；解析完成前为 undefined */
   instanceDir: string | undefined;
-  /** 隔离状态：isolated / shared / unknown（unknown 表示没有显式标记） */
-  isolation: "isolated" | "shared" | "unknown" | undefined;
+  /** 隔离状态：isolated / shared / confirm（外部自定义目录）/ unknown（没有显式标记） */
+  isolation: "isolated" | "shared" | "confirm" | "unknown" | undefined;
   /** 目录是否已经解析完成（未完成时不要把 instanceDir 当真实路径用） */
   resolved: boolean;
   /** 解析目录时的错误（成功或未选版本时为 null） */

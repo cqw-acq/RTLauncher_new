@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Camera, Copy, Check, X, Plus } from "lucide-react";
 import { useLaunchContext } from "@/components/launch/launch-provider";
 import { useInstancePath } from "@/hooks/use-instance-path";
@@ -27,39 +27,56 @@ export default function GameSettingsScreenshots() {
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
 
   const screenshotsDir = instanceDir ? `${instanceDir}/screenshots` : undefined;
+  // 异步操作完成后用来确认目录没被切走 (PR #106 CodeRabbit)
+  const screenshotsDirRef = useRef(screenshotsDir);
+  screenshotsDirRef.current = screenshotsDir;
 
   useEffect(() => {
-    // 目录还在解析时保持加载态，否则会先闪一下空列表
-    if (!configLoaded || !instanceDirResolved) return;
+    // 目录还在解析时清空并保持加载态：换了隔离方式后不能继续显示上一个目录的截图
+    // (PR #106 CodeRabbit)
+    if (!configLoaded || !instanceDirResolved) {
+      setScreenshots([]);
+      setLoading(true);
+      return;
+    }
 
     if (!screenshotsDir) {
-      const timer = window.setTimeout(() => setLoading(false), 0);
+      const timer = window.setTimeout(() => {
+        setScreenshots([]);
+        setLoading(false);
+      }, 0);
       return () => window.clearTimeout(timer);
     }
 
+    let stale = false;
     const loadScreenshots = async () => {
       try {
         setLoading(true);
         setError(null);
-        
+
         const files = await invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
           "vm_list_dir", 
           { dirPath: screenshotsDir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
         );
-        
+        if (stale) return;
+
         const imageFiles = files
           .filter(f => !f.is_dir)
           .sort((a, b) => b.name.localeCompare(a.name));
         
         setScreenshots(imageFiles);
       } catch (err) {
-        setError(String(err));
+        if (!stale) setError(String(err));
       } finally {
-        setLoading(false);
+        if (!stale) setLoading(false);
       }
     };
 
     loadScreenshots();
+    // 目录切换或卸载后，旧请求的结果直接丢弃
+    return () => {
+      stale = true;
+    };
   }, [configLoaded, instanceDirResolved, screenshotsDir]);
 
   const getImageBase64 = async (path: string): Promise<string> => {
@@ -109,11 +126,15 @@ export default function GameSettingsScreenshots() {
         });
       }
       
-      // 刷新截图列表
+      // 刷新截图列表；目录在上传期间被切走就丢弃这次结果
       const refreshedFiles = await invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
         "vm_list_dir", 
         { dirPath: screenshotsDir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
       );
+      if (screenshotsDirRef.current !== screenshotsDir) {
+        document.body.removeChild(input);
+        return;
+      }
       
       const imageFiles = refreshedFiles
         .filter(f => !f.is_dir)

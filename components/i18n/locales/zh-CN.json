@@ -194,6 +194,8 @@
       "isolationUseRoot": "根目录",
       "isolationCancel": "取消启动",
       "isolationCancelled": "已取消启动，未记录隔离方式",
+      "isolationPromptBusy": "上一次启动还在等待隔离方式确认，本次启动已忽略",
+      "launchCancelledBeforeStart": "已在启动前取消",
       "isolationSetIsolated": "版本隔离：{instance} 已设为隔离",
       "isolationSetShared": "版本隔离：{instance} 已设为不隔离"
     },
