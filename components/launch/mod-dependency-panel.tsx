@@ -79,7 +79,7 @@ function is_platform_dep(mod_id: string): boolean {
 export function ModDependencyPanel() {
   const { t } = useI18n();
   const { config, logs } = useLaunchContext();
-  const { instanceDir, loading: instanceLoading } = useInstancePath();
+  const { instanceDir, resolved: instanceDirResolved, loading: instanceLoading } = useInstancePath();
 
   const [analysis, setAnalysis] = useState<ModDependencyAnalysis | null>(null);
   const [loaderReport, setLoaderReport] = useState<LoaderLogReport | null>(null);
@@ -127,11 +127,12 @@ export function ModDependencyPanel() {
   }, [instanceDir]);
 
   useEffect(() => {
-    if (!instanceLoading && instanceDir) {
+    // 等目录解析完成再分析，否则会拿到 undefined 或旧路径
+    if (!instanceLoading && instanceDirResolved && instanceDir) {
       runAnalysis(false);
       refreshLoaderReport();
     }
-  }, [instanceLoading, instanceDir, runAnalysis, refreshLoaderReport]);
+  }, [instanceLoading, instanceDirResolved, instanceDir, runAnalysis, refreshLoaderReport]);
 
   const totalIssues =
     (analysis?.missing_dependencies.length || 0) +

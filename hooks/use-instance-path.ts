@@ -1,9 +1,13 @@
 "use client";
 
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useLaunchContext } from "@/components/launch/launch-provider";
 import { useInstances } from "@/hooks/use-instances";
+import {
+  currentIsolationRevision,
+  subscribeIsolationChanged,
+} from "@/hooks/instance-path-events";
 import type { InstanceData } from "@/types";
 
 const ensuredInstanceDirs = new Set<string>();
@@ -29,9 +33,27 @@ function ensureInstanceDirs(instanceDir: string): Promise<void> {
   return request;
 }
 
+/** 后端 resolve_game_directory_cmd 的返回 */
+export interface GameDirectoryResolution {
+  dir: string;
+  isolation: "isolated" | "shared" | "confirm" | "unknown";
+  name: string;
+  needsConfirm: boolean;
+}
+
+type Resolution = GameDirectoryResolution & { key: string };
+
 export interface InstancePathInfo {
-  /** <minecraftPath>/versions/<name>，无实例时为 undefined */
+  /** 实际游戏目录：隔离时是 <minecraftPath>/versions/<name>，否则是 .minecraft 根目录；解析完成前为 undefined */
   instanceDir: string | undefined;
+  /** 隔离状态：isolated / shared / confirm（外部自定义目录）/ unknown（没有显式标记） */
+  isolation: "isolated" | "shared" | "confirm" | "unknown" | undefined;
+  /** 目录是否已经解析完成（未完成时不要把 instanceDir 当真实路径用） */
+  resolved: boolean;
+  /** 解析目录时的错误（成功或未选版本时为 null） */
+  resolveError: string | null;
+  /** 需要用户在启动前确认一次隔离方式 */
+  needsConfirm: boolean;
   /** 当前选中的实例（仅当启动配置中确实选中且能匹配到已安装实例时才非空） */
   selectedInstance: InstanceData | null;
   /** 实例文件夹名（用于拼接子目录） */
@@ -109,10 +131,67 @@ export function useInstancePath(): InstancePathInfo {
     ?? (config.loadName || undefined)
     ?? (config.versionName || undefined);
 
-  // 构建实例目录
-  const instanceDir = config.minecraftPath && instanceFolderName
-    ? `${config.minecraftPath}/versions/${instanceFolderName}`
-    : undefined;
+  // 实际游戏目录由后端统一判定（显式隔离标记），页面和启动侧共用同一份输入，
+  // 避免两边各自按名字拼路径、指向不同目录 (PR #106 cqw-acq important 3)
+  const [resolution, setResolution] = useState<Resolution | null>(null);
+
+  // 隔离标记变化后要重新解析，否则已挂载的页面会一直读旧目录
+  // (PR #106 cqw-acq nit 4)
+  const [revision, setRevision] = useState(currentIsolationRevision);
+
+  useEffect(() => subscribeIsolationChanged(() => setRevision(currentIsolationRevision())), []);
+
+  // 没有选中版本时不要去问后端：否则会拿到 .minecraft 根目录，
+  // 资源页会直接列出并操作根目录的内容 (PR #106 cqw-acq nit 5)
+  const hasVersion = Boolean(config.versionName || config.loadName);
+
+  const resolveKey = [
+    config.minecraftPath,
+    config.versionName,
+    config.loadType,
+    config.loadName,
+    String(revision),
+  ].join("|");
+
+  // 只有输入完全匹配的解析结果才算数；解析完成前 instanceDir 保持 undefined，
+  // 避免把文件写进占位目录 (PR #106 cqw-acq nit 1 / nit 2)
+  const current = resolution && resolution.key === resolveKey ? resolution : null;
+  const instanceDir = current?.dir;
+
+  const [resolveError, setResolveError] = useState<{ key: string; message: string } | null>(null);
+  const currentError = resolveError?.key === resolveKey ? resolveError.message : null;
+
+  useEffect(() => {
+    if (!config.minecraftPath || !hasVersion) return;
+    let cancelled = false;
+    invoke<GameDirectoryResolution>("resolve_game_directory_cmd", {
+      minecraftPath: config.minecraftPath,
+      versionName: config.versionName || "",
+      loadType: config.loadType || "0",
+      loadName: config.loadName || "",
+    })
+      .then((result) => {
+        if (cancelled) return;
+        setResolveError(null);
+        setResolution(result ? { key: resolveKey, ...result } : null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setResolution(null);
+          setResolveError({ key: resolveKey, message: String(err) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    resolveKey,
+    hasVersion,
+    config.minecraftPath,
+    config.versionName,
+    config.loadType,
+    config.loadName,
+  ]);
 
   useEffect(() => {
     // 等待扫描确认实例后再创建标准目录；否则首页与目标页面会在路由
@@ -126,6 +205,12 @@ export function useInstancePath(): InstancePathInfo {
 
   return {
     instanceDir,
+    isolation: current?.isolation,
+    // 没选版本时不需要解析，算已完成，页面照旧提示「请先选择实例」；
+    // 解析失败也算结束，避免页面一直转圈 (PR #106 cqw-acq nit 6)
+    resolved: !hasVersion || !!current || !!currentError,
+    resolveError: currentError,
+    needsConfirm: current?.needsConfirm ?? false,
     selectedInstance,
     instanceFolderName,
     minecraftPath: config.minecraftPath,

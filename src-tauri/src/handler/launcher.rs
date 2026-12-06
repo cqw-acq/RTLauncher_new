@@ -7,7 +7,7 @@ mod process;
 use std::path::PathBuf;
 use tauri::Manager;
 
-use arguments::{build_jvm_arguments_inner, VersionJson};
+use arguments::{build_jvm_arguments_inner, resolve_game_directory, VersionJson};
 use java_runtime::{
     get_java_major_version, major_version_to_runtime_name, required_java_major_from_jar,
 };
@@ -15,6 +15,81 @@ use process::run_command;
 
 pub use arguments::build_jvm_arguments;
 pub use process::kill_game_process;
+
+/// 游戏目录解析结果（前端用它决定显示哪个目录、要不要弹窗确认）
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameDirectoryResolution {
+    /// 实际会作为 `--gameDir` 的目录（统一用 `/` 分隔）
+    pub dir: String,
+    /// isolated / shared / unknown
+    pub isolation: String,
+    /// 版本文件夹名（写隔离标记时用）
+    pub name: String,
+    /// 需要向用户确认一次
+    pub needs_confirm: bool,
+}
+
+/// 返回当前配置下实际会使用的游戏目录（供设置页和启动前确认使用）
+#[tauri::command]
+pub fn resolve_game_directory_cmd(
+    minecraft_path: &str,
+    version_name: &str,
+    load_type: &str,
+    load_name: &str,
+) -> GameDirectoryResolution {
+    let name = arguments::isolation_dir_name(version_name, load_type, load_name);
+    let version_dir = PathBuf::from(minecraft_path).join("versions").join(&name);
+    let state = if load_type != "0" && !load_name.is_empty() {
+        // 加载器实例固定隔离，不需要标记
+        arguments::IsolationState::Isolated
+    } else {
+        arguments::detect_instance_isolation(&version_dir)
+    };
+    // 目录和状态必须来自同一次读取，否则标记在两次读取之间被改掉会自相矛盾
+    // (PR #106 CodeRabbit)
+    let dir = match state {
+        arguments::IsolationState::Isolated => version_dir.clone(),
+        arguments::IsolationState::Shared
+        | arguments::IsolationState::NeedsConfirm
+        | arguments::IsolationState::Unknown => PathBuf::from(minecraft_path),
+    };
+
+    GameDirectoryResolution {
+        // 统一分隔符，避免前端用 / 拼出来的路径和 Windows 的 \ 对不上
+        dir: dir.to_string_lossy().replace('\\', "/"),
+        isolation: state.as_str().to_string(),
+        name,
+        needs_confirm: match state {
+            // 自定义目录：存档不在版本目录里，必须问
+            arguments::IsolationState::NeedsConfirm => true,
+            arguments::IsolationState::Unknown => {
+                arguments::instance_dir_has_content(&version_dir)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// 供其它模块复用同一套版本隔离判定（诊断、导出等）
+pub fn resolve_game_directory_for(
+    minecraft_path: &str,
+    version_name: &str,
+    load_type: &str,
+    load_name: &str,
+) -> PathBuf {
+    resolve_game_directory(minecraft_path, version_name, load_type, load_name)
+}
+
+/// 写入版本隔离标记（首次确认后调用）
+#[tauri::command]
+pub fn set_instance_isolation_cmd(
+    minecraft_path: &str,
+    name: &str,
+    isolated: bool,
+) -> Result<(), String> {
+    arguments::write_instance_isolation(minecraft_path, name, isolated)
+}
 
 /// 启动游戏（构建参数并执行 Java 进程）
 ///
@@ -79,12 +154,15 @@ pub async fn launch_game(
     // 构建参数与拉起进程同样是阻塞 I/O。run_command 会在登记进程的同一把锁内
     // 再检查一次取消，保证终止命令不会落在“已拉起但未登记”的空档里。
     let launch_generation = ticket.generation();
+    // 游戏目录只解析一次，参数和 cwd 用同一个值 (PR #106 CodeRabbit)
+    let game_directory = resolve_game_directory(&minecraft_path, &version_name, &loadType, &loadName);
     let args = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
         let args = build_jvm_arguments_inner(
             app.clone(),
             &minecraft_path,
             &resolved_java_path,
             &wrapper_path,
+            &game_directory,
             &max_memory,
             &version_name,
             &minecraft_version,
@@ -102,10 +180,13 @@ pub async fn launch_game(
         )
         .map_err(|e| e.to_string())?;
 
+        // 工作目录必须是实际游戏目录：log4j 的 logs/latest.log 会落在 cwd 下，
+        // 而诊断按 instanceDir/logs 去读，cwd 用根目录就读不到
+        // (PR #106 cqw-acq 已有问题 1)。
         run_command(
             args.clone(),
             PathBuf::from(&resolved_java_path),
-            PathBuf::from(&minecraft_path),
+            game_directory,
             app,
             launch_generation,
         )

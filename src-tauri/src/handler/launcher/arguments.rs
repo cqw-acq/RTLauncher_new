@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tauri::Emitter;
 
@@ -722,11 +722,14 @@ pub fn build_jvm_arguments(
     window_height: &str,
     custom_jvm_args: &str,
 ) -> Result<String, String> {
+    let game_directory =
+        resolve_game_directory(minecraft_path, version_name, loadType, loadName);
     build_jvm_arguments_inner(
         app,
         minecraft_path,
         java_path,
         wrapper_path,
+        &game_directory,
         max_memory,
         version_name,
         minecraft_version,
@@ -746,11 +749,209 @@ pub fn build_jvm_arguments(
     .map_err(|e| e.to_string())
 }
 
+/// RTL 自己写入的版本隔离标记（内容 "1" = 隔离，"0" = 不隔离）
+pub(super) const ISOLATION_MARKER: &str = ".rtl-isolation";
+
+/// 版本隔离的判定结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IsolationState {
+    /// 显式标记为版本隔离
+    Isolated,
+    /// 显式标记为共享根目录
+    Shared,
+    /// 游戏在别的自定义目录里，必须让用户确认
+    NeedsConfirm,
+    /// 没有任何显式标记，需要向用户确认一次
+    Unknown,
+}
+
+impl IsolationState {
+    /// 给前端用的字符串表示
+    pub(super) fn as_str(&self) -> &'static str {
+        match self {
+            IsolationState::Isolated => "isolated",
+            IsolationState::Shared => "shared",
+            IsolationState::NeedsConfirm => "confirm",
+            IsolationState::Unknown => "unknown",
+        }
+    }
+}
+
+/// 本次启动对应的版本文件夹名
+pub(super) fn isolation_dir_name(version_name: &str, load_type: &str, load_name: &str) -> String {
+    if load_type != "0" && !load_name.is_empty() {
+        load_name.to_string()
+    } else {
+        version_name.to_string()
+    }
+}
+
+/// 读取 RTL 自己写的隔离标记
+fn read_rtl_isolation(version_dir: &Path) -> Option<IsolationState> {
+    let content = std::fs::read_to_string(version_dir.join(ISOLATION_MARKER)).ok()?;
+    match content.trim() {
+        "1" => Some(IsolationState::Isolated),
+        "0" => Some(IsolationState::Shared),
+        _ => None,
+    }
+}
+
+/// 读取 PCL2 的 ini：`键:值`，第一个 `:` 拆分，没有段名（ModBase.vb 的 IniGetContent）
+fn read_pcl2_ini(path: &Path, wanted: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let Some(idx) = line.find(':') else { continue };
+        if line[..idx].trim().eq_ignore_ascii_case(wanted) {
+            return Some(line[idx + 1..].trim().to_string());
+        }
+    }
+    None
+}
+
+/// 读取 PCL2 的版本隔离配置：`versions/<name>/PCL/Setup.ini`。
+///
+/// 2.9.x 存的是布尔 `VersionArgumentIndieV2`；更早的版本存
+/// `VersionArgumentIndie`，取值 0 = 跟随全局、1 = 隔离、2 = 共享，**不是布尔**。
+/// 认不出来的取值一律返回 `None`，交给首次确认兜底
+/// (PR #106 cqw-acq important 1)。
+fn read_pcl2_isolation(version_dir: &Path) -> Option<IsolationState> {
+    let setup_ini = version_dir.join("PCL").join("Setup.ini");
+
+    if let Some(value) = read_pcl2_ini(&setup_ini, "VersionArgumentIndieV2") {
+        if let Some(state) = match value.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(IsolationState::Isolated),
+            "false" | "0" => Some(IsolationState::Shared),
+            _ => None,
+        } {
+            return Some(state);
+        }
+    }
+
+    read_pcl2_ini(&setup_ini, "VersionArgumentIndie").and_then(|value| match value.as_str() {
+        "1" => Some(IsolationState::Isolated),
+        "2" => Some(IsolationState::Shared),
+        // 0 = 跟随 PCL 的全局设置，不替用户决定
+        _ => None,
+    })
+}
+
+/// 读取 HMCL 3 的每版本设置：`versions/<name>/hmclversion.cfg`（JSON）。
+///
+/// `gameDirType` 是枚举序号：0 = 根目录、1 = 版本目录、2 = 自定义目录；
+/// `usesGlobal` 为 true 时这一整份设置都不生效，跟随全局
+/// (PR #106 cqw-acq important 3)。
+fn read_hmcl_isolation(version_dir: &Path) -> Option<IsolationState> {
+    let content = std::fs::read_to_string(version_dir.join("hmclversion.cfg")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+
+    if json.get("usesGlobal").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+
+    match json.get("gameDirType").and_then(|v| v.as_i64()) {
+        Some(0) => Some(IsolationState::Shared),
+        Some(1) => Some(IsolationState::Isolated),
+        // 自定义目录：存档可能在那边，不能悄悄用根目录启动
+        Some(2) => Some(IsolationState::NeedsConfirm),
+        _ => None,
+    }
+}
+
+/// 判定某个版本目录的隔离状态：只认显式标记，不做内容推断
+pub(super) fn detect_instance_isolation(version_dir: &Path) -> IsolationState {
+    read_rtl_isolation(version_dir)
+        .or_else(|| read_pcl2_isolation(version_dir))
+        .or_else(|| read_hmcl_isolation(version_dir))
+        .unwrap_or(IsolationState::Unknown)
+}
+
+/// 目录里是否有“真实内容”，忽略隐藏文件和系统生成文件 (PR #106 cqw-acq important 4)
+fn has_meaningful_entries(dir: &Path) -> bool {
+    const IGNORED: &[&str] = &["desktop.ini", "thumbs.db", ".ds_store"];
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        !name.starts_with('.') && !IGNORED.contains(&name.as_str())
+    })
+}
+
+/// options.txt 里除了 `lang:` 之外是否还有别的内容。
+///
+/// RTL 安装原版时会写入只有一行 `lang:zh_cn` 的 options.txt（`ensure_options_lang`），
+/// 那不是用户数据，不能拿来当“目录里有设置”的证据
+/// (PR #106 cqw-acq important 2)。
+fn options_has_real_content(path: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    content
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.trim().starts_with("lang:"))
+}
+
+/// 版本目录里是否有需要用户确认的内容。
+///
+/// 故意不看 `mods`：Fabric API 的安装暂存会留在原版目录里
+/// (PR #106 cqw-acq important 2)，拿它当证据会误判。
+pub(super) fn instance_dir_has_content(version_dir: &Path) -> bool {
+    options_has_real_content(&version_dir.join("options.txt"))
+        || ["logs", "shaderpacks", "resourcepacks", "saves"]
+            .iter()
+            .any(|sub| has_meaningful_entries(&version_dir.join(sub)))
+}
+
+/// 计算本次启动实际使用的游戏目录。
+///
+/// 判定顺序：加载器实例固定隔离 → 显式标记（RTL / PCL2 / HMCL）→ 没有标记就按“不隔离”。
+/// 绝不根据目录内容去猜：猜错会让玩家看到存档、设置“全没了”
+/// (PR #106 cqw-acq important 1)。
+pub(super) fn resolve_game_directory(
+    minecraft_path: &str,
+    version_name: &str,
+    load_type: &str,
+    load_name: &str,
+) -> PathBuf {
+    let minecraft_path_buf = PathBuf::from(minecraft_path);
+    let isolation_dir = minecraft_path_buf
+        .join("versions")
+        .join(isolation_dir_name(version_name, load_type, load_name));
+
+    // 加载器实例的 mods 就在 versions/<loadName> 下，保持原有的固定隔离行为
+    if load_type != "0" && !load_name.is_empty() {
+        return isolation_dir;
+    }
+
+    match detect_instance_isolation(&isolation_dir) {
+        IsolationState::Isolated => isolation_dir,
+        // 没有标记 / 自定义目录时保持升级前的行为：根目录，并让上层去确认
+        IsolationState::Shared | IsolationState::NeedsConfirm | IsolationState::Unknown => {
+            minecraft_path_buf
+        }
+    }
+}
+
+/// 写入隔离标记（用户在首次确认里选过之后调用）
+pub(super) fn write_instance_isolation(
+    minecraft_path: &str,
+    name: &str,
+    isolated: bool,
+) -> Result<(), String> {
+    let dir = PathBuf::from(minecraft_path).join("versions").join(name);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建实例目录 {}: {}", dir.display(), e))?;
+    let marker = dir.join(ISOLATION_MARKER);
+    std::fs::write(&marker, if isolated { "1" } else { "0" })
+        .map_err(|e| format!("无法写入隔离标记 {}: {}", marker.display(), e))
+}
+
 pub(super) fn build_jvm_arguments_inner(
     app_handle: tauri::AppHandle,
     minecraft_path: &str,
     java_path: &str,
     wrapper_path: &str,
+    game_directory: &Path,
     max_memory: &str,
     version_name: &str,
     minecraft_version: &str,
@@ -779,14 +980,8 @@ pub(super) fn build_jvm_arguments_inner(
         );
     }
 
-    // 确定实际的游戏目录（用于运行游戏）
-    let game_directory = if loadType != "0" && !loadName.is_empty() {
-        // 对于有加载器的情况，游戏目录应该是版本隔离目录
-        minecraft_path_buf.join("versions").join(loadName)
-    } else {
-        // 对于原版，游戏目录应该是 minecraft_path 本身
-        minecraft_path_buf.clone()
-    };
+    // 游戏目录由调用方解析一次后传进来，避免这里再查一遍导致
+    // `--gameDir` 和 `run_command` 的 cwd 不一致 (PR #106 CodeRabbit)
 
     // 如果 uuid 为空或不合法，根据玩家名生成离线 UUID
     let uuid = if uuid.is_empty() || !is_valid_uuid(uuid) {
@@ -1556,7 +1751,7 @@ pub(super) fn build_jvm_arguments_inner(
                         .join(format!("{}-natives", version_name)),
                 ),
             )
-            .replace("${game_directory}", &format_path(game_directory.clone()))
+            .replace("${game_directory}", &format_path(game_directory.to_path_buf()))
             .replace(
                 "${assets_root}",
                 &format_path(minecraft_path_buf.join("assets")),
@@ -2186,7 +2381,14 @@ pub(super) fn build_jvm_arguments_inner(
     }
 
     if !wrapper_path.is_empty() {
-        let wrapper_abs = format_path(PathBuf::from(wrapper_path));
+        // Java 现在在游戏目录里启动，相对路径的 wrapper 要按 .minecraft 根目录解析，
+        // 否则隔离实例会去 versions/<name> 里找 (PR #106 CodeRabbit)
+        let wrapper = PathBuf::from(wrapper_path);
+        let wrapper_abs = if wrapper.is_absolute() {
+            format_path(wrapper)
+        } else {
+            format_path(minecraft_path_buf.join(wrapper))
+        };
         args.push("-jar".to_string());
         args.push(wrapper_abs);
     }
@@ -2251,7 +2453,7 @@ pub(super) fn build_jvm_arguments_inner(
         }
         // 特判：处理 --game-dir 参数，确保游戏目录正确设置
         else if arg == "--game-dir" && i + 1 < game_args_vec.len() {
-            let game_dir = format_path(game_directory.clone());
+            let game_dir = format_path(game_directory.to_path_buf());
             forwarded_args.push(arg.clone());
             forwarded_args.push(game_dir);
             i += 1; // 跳过原值
@@ -2276,36 +2478,15 @@ pub(super) fn build_jvm_arguments_inner(
     game_app_args.extend(forwarded_args.iter().cloned());
     game_app_args.extend(filtered_game_args.iter().cloned());
 
-    // 处理option.txt文件
+    // 处理 options.txt：只在文件不存在时写入默认语言。
+    // 每次启动都强制写 lang:zh_cn 会把玩家在游戏里改的语言改回来
+    // (PR #106 cqw-acq 已有问题 2)。
     let option_file_path = game_directory.join("options.txt");
-
-    // 检查并创建option.txt文件
     if !option_file_path.exists() {
         if let Some(parent) = option_file_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        std::fs::write(&option_file_path, "").ok();
-    }
-
-    // 读取并修改option.txt文件
-    if let Ok(content) = std::fs::read_to_string(&option_file_path) {
-        let mut has_lang = false;
-        let mut new_content = String::new();
-
-        for line in content.lines() {
-            if line.trim().starts_with("lang:") {
-                new_content.push_str(&format!("lang:zh_cn\n"));
-                has_lang = true;
-            } else {
-                new_content.push_str(&format!("{}\n", line));
-            }
-        }
-
-        if !has_lang {
-            new_content.push_str("lang:zh_cn\n");
-        }
-
-        std::fs::write(&option_file_path, new_content).ok();
+        std::fs::write(&option_file_path, "lang:zh_cn\n").ok();
     }
 
     // 如果有 Wrapper 则用 Wrapper 主类包裹原始主类，否则直接使用原始主类
@@ -2859,5 +3040,184 @@ mod tests {
             replace_jvm_placeholders("-Dfoo=${unknown}", &values),
             "-Dfoo={}"
         );
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// 建一个临时 .minecraft，并创建 versions/<name>
+    ///
+    /// 放在 `target/` 下而不是系统临时目录：部分环境（沙箱、受限 CI）会拒写 `%TEMP%`。
+    fn fixture(name: &str) -> (TempDir, PathBuf) {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("isolation-tests");
+        fs::create_dir_all(&base).unwrap();
+        let root = TempDir::new_in(&base).unwrap();
+        let version_dir = root.path().join("versions").join(name);
+        fs::create_dir_all(&version_dir).unwrap();
+        (root, version_dir)
+    }
+
+    fn resolve(root: &TempDir, version_name: &str, load_type: &str, load_name: &str) -> PathBuf {
+        resolve_game_directory(root.path().to_str().unwrap(), version_name, load_type, load_name)
+    }
+
+    #[test]
+    fn loader_instance_is_always_isolated() {
+        let (root, _) = fixture("1.21.1-fabric");
+        let dir = resolve(&root, "1.21.1", "1", "1.21.1-fabric");
+        assert!(
+            dir.ends_with("versions/1.21.1-fabric"),
+            "加载器实例应固定隔离，实际: {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn vanilla_without_marker_falls_back_to_root() {
+        // 没有显式标记时保持升级前的行为，绝不根据目录内容猜
+        let (root, version_dir) = fixture("1.20.1");
+        fs::create_dir_all(version_dir.join("saves").join("world")).unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn rtl_marker_wins() {
+        let (root, version_dir) = fixture("1.20.1");
+        fs::write(version_dir.join(ISOLATION_MARKER), "1").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        fs::write(version_dir.join(ISOLATION_MARKER), "0").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn pcl2_legacy_isolation_values_are_mapped_correctly() {
+        let (root, version_dir) = fixture("1.20.1");
+        let setup_ini = version_dir.join("PCL").join("Setup.ini");
+        fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
+
+        // 1 = 隔离
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndie:1\r\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        // 2 = 共享
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndie:2\r\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+
+        // 0 = 跟随全局，不替用户决定：按“未知”处理，交给首次确认
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndie:0\r\n").unwrap();
+        assert_eq!(
+            detect_instance_isolation(&version_dir),
+            IsolationState::Unknown
+        );
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn pcl2_v2_boolean_wins_over_the_legacy_value() {
+        let (root, version_dir) = fixture("1.20.1");
+        let setup_ini = version_dir.join("PCL").join("Setup.ini");
+        fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
+
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndieV2:True\r\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        fs::write(&setup_ini, "State:0\r\nVersionArgumentIndieV2:False\r\n").unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+
+        // 两个键同时存在时 V2 优先
+        fs::write(
+            &setup_ini,
+            "State:0\r\nVersionArgumentIndie:1\r\nVersionArgumentIndieV2:False\r\n",
+        )
+        .unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn hmcl_per_version_cfg_is_honored() {
+        let (root, version_dir) = fixture("1.20.1");
+        let cfg = version_dir.join("hmclversion.cfg");
+
+        // 1 = VERSION_FOLDER
+        fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 1}"#).unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        // 0 = ROOT_FOLDER
+        fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 0}"#).unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+
+        // 2 = CUSTOM：存档可能在别的目录，必须确认
+        fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 2}"#).unwrap();
+        assert_eq!(
+            detect_instance_isolation(&version_dir),
+            IsolationState::NeedsConfirm
+        );
+
+        // usesGlobal = true 时整份设置不生效
+        fs::write(&cfg, r#"{"usesGlobal": true, "gameDirType": 1}"#).unwrap();
+        assert_eq!(
+            detect_instance_isolation(&version_dir),
+            IsolationState::Unknown
+        );
+    }
+
+    #[test]
+    fn hidden_and_system_files_do_not_count_as_content() {
+        let (_root, version_dir) = fixture("1.20.1");
+        let saves = version_dir.join("saves");
+        fs::create_dir_all(&saves).unwrap();
+        for name in [".DS_Store", "desktop.ini", "Thumbs.db"] {
+            fs::write(saves.join(name), b"x").unwrap();
+        }
+        assert!(!instance_dir_has_content(&version_dir));
+
+        fs::create_dir_all(saves.join("world")).unwrap();
+        assert!(instance_dir_has_content(&version_dir));
+    }
+
+    #[test]
+    fn mods_do_not_trigger_confirmation() {
+        // Fabric API 的安装暂存会留在原版目录的 mods 里，不能拿它当证据
+        let (_root, version_dir) = fixture("1.21.1");
+        let mods = version_dir.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(mods.join("fabric-api-0.1.2.jar"), b"x").unwrap();
+        assert!(!instance_dir_has_content(&version_dir));
+    }
+
+    #[test]
+    fn rtl_installed_options_with_only_lang_is_not_content() {
+        // RTL 装原版时会写只有一行的 options.txt（ensure_options_lang），
+        // 不能因此判定“目录里有设置”
+        let (_root, version_dir) = fixture("1.21.1");
+        fs::write(version_dir.join("options.txt"), "lang:zh_cn\n").unwrap();
+        assert!(!instance_dir_has_content(&version_dir));
+    }
+
+    #[test]
+    fn unknown_with_content_needs_confirmation() {
+        let (_root, version_dir) = fixture("1.20.1");
+        assert_eq!(detect_instance_isolation(&version_dir), IsolationState::Unknown);
+        assert!(!instance_dir_has_content(&version_dir));
+
+        fs::write(version_dir.join("options.txt"), "lang:en_us\nfov:0.5\n").unwrap();
+        assert!(instance_dir_has_content(&version_dir));
+    }
+
+    #[test]
+    fn write_marker_roundtrip() {
+        let (root, version_dir) = fixture("1.20.1");
+        write_instance_isolation(root.path().to_str().unwrap(), "1.20.1", true).unwrap();
+        assert_eq!(detect_instance_isolation(&version_dir), IsolationState::Isolated);
+
+        write_instance_isolation(root.path().to_str().unwrap(), "1.20.1", false).unwrap();
+        assert_eq!(detect_instance_isolation(&version_dir), IsolationState::Shared);
     }
 }

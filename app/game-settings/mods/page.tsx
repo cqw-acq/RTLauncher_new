@@ -293,7 +293,13 @@ export default function ModsPage() {
     return () => window.clearTimeout(t);
   }, [loadingState.configLoaded]);
 
-  if (!loadingState.configLoaded || (loadingState.configLoaded && !preparingTimeout && (loadingState.instancesScanning || !loadingState.minecraftPath))) {
+  // 目录解析不受 1.2s 超时影响：解析没完成前不能拿旧列表去操作
+  // (PR #106 CodeRabbit)
+  if (
+    !loadingState.configLoaded ||
+    !loadingState.instanceDirResolved ||
+    (loadingState.configLoaded && !preparingTimeout && (loadingState.instancesScanning || !loadingState.minecraftPath))
+  ) {
     return (
       <ResourcePageFallback
         title="pageFactory.loadingConfiguration"

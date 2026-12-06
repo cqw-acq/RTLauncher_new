@@ -101,7 +101,7 @@ export function createResourcePage(config: ResourcePageConfig): React.FC {
   const Component: React.FC = () => {
     const { t } = useI18n();
     const { config: launcherConfig } = useLaunchContext();
-    const { instanceDir, selectedInstance, minecraftPath, configLoaded, loading: instancesScanning } = useInstancePath();
+    const { instanceDir, resolved: instanceDirResolved, selectedInstance, minecraftPath, configLoaded, loading: instancesScanning } = useInstancePath();
 
     // 「准备中」中间状态：configLoaded=true 但 instancesScanning 或 其他依赖还没到
     const [preparingTimeout, setPreparingTimeout] = useState(false);
@@ -164,7 +164,13 @@ export function createResourcePage(config: ResourcePageConfig): React.FC {
       directoryNavigation,
     );
 
-    if (!configLoaded || (configLoaded && !preparingTimeout && instancesScanning)) {
+    // 游戏目录还在解析时也留在加载页，否则会先闪一下「未配置」；
+    // 这一条不受 1.2s 超时影响 (PR #106 cqw-acq nit 6 / CodeRabbit)
+    if (
+      !configLoaded ||
+      !instanceDirResolved ||
+      (configLoaded && !preparingTimeout && instancesScanning)
+    ) {
       return (
         <motion.div
           variants={fadeSlideUp}
@@ -275,7 +281,7 @@ export function useResourcePage(config: ResourcePageConfig): {
     rightIconBg: string;
     rightTitle: string;
   };
-  loadingState: { configLoaded: boolean; minecraftPath: string | undefined; instanceDir: string | undefined; instancesScanning: boolean };
+  loadingState: { configLoaded: boolean; minecraftPath: string | undefined; instanceDir: string | undefined; instanceDirResolved: boolean; instancesScanning: boolean };
   extra: ResourcePageExtra;
 } {
   const { t } = useI18n();
@@ -297,7 +303,7 @@ export function useResourcePage(config: ResourcePageConfig): {
   } = config;
 
   const { config: launcherConfig } = useLaunchContext();
-  const { instanceDir, selectedInstance, minecraftPath, configLoaded, loading: instancesScanning } = useInstancePath();
+  const { instanceDir, resolved: instanceDirResolved, selectedInstance, minecraftPath, configLoaded, loading: instancesScanning } = useInstancePath();
 
   const versionName =
     versionSource === "instance"
@@ -380,7 +386,7 @@ export function useResourcePage(config: ResourcePageConfig): {
       onOpenViewer,
       viewerExtensions,
     },
-    loadingState: { configLoaded, minecraftPath, instanceDir, instancesScanning },
+    loadingState: { configLoaded, minecraftPath, instanceDir, instanceDirResolved, instancesScanning },
     extra: {
       instanceModInfo: manager.instanceModInfo,
       cacheModInfo: manager.cacheModInfo,

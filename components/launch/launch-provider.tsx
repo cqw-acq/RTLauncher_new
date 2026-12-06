@@ -11,6 +11,12 @@ import React, {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAccountContext } from "@/components/accounts/account-provider";
+import type { GameDirectoryResolution } from "@/hooks/use-instance-path";
+import { notifyIsolationChanged } from "@/hooks/instance-path-events";
+import {
+  IsolationConfirmDialog,
+  type IsolationChoice,
+} from "@/components/launch/isolation-confirm-dialog";
 import { isTauriRuntime } from "@/lib/tauri-runtime";
 import { log4jParser } from "@/components/launch/log4j-progress-parser";
 import { useI18n } from "@/components/i18n/use-i18n";
@@ -113,6 +119,28 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
   const [lastExitCode, setLastExitCode] = useState<number | null>(null);
   const logIdRef = useRef(0);
   const gameFullyStartedRef = useRef(false);
+  const isolationPromptRef = useRef<((choice: IsolationChoice) => void) | null>(null);
+  const [isolationPrompt, setIsolationPrompt] = useState<string | null>(null);
+  // preflight 期间的取消请求，launchGame 在拉起游戏前要检查
+  const cancelRequestedRef = useRef(false);
+
+  /** 弹窗等待用户选隔离方式，取消时返回 "cancel"；已有待答弹窗时返回 null 表示拒绝这次启动 */
+  const askIsolation = useCallback((instanceName: string) => {
+    if (isolationPromptRef.current) {
+      // 上一次启动还在等用户选，不能把它的 resolver 顶掉
+      return null;
+    }
+    setIsolationPrompt(instanceName);
+    return new Promise<IsolationChoice>((resolve) => {
+      isolationPromptRef.current = resolve;
+    });
+  }, []);
+
+  const handleIsolationChoice = useCallback((choice: IsolationChoice) => {
+    setIsolationPrompt(null);
+    isolationPromptRef.current?.(choice);
+    isolationPromptRef.current = null;
+  }, []);
 
 
   // 本地配置先恢复，使首屏不必等待原生 I/O；原生路径查询完成后再无缝合并。
@@ -322,6 +350,9 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       if (status !== "preparing" && status !== "launching" && status !== "running") {
         return;
       }
+      // 记下这次取消：preflight（解析目录、隔离确认）里进程还没登记，
+      // kill_game_process 拦不住，后面的续体要自己看这个标记 (PR #106 CodeRabbit)
+      cancelRequestedRef.current = true;
       try {
         const result = await invoke<string>("kill_game_process");
         const now = Date.now();
@@ -340,10 +371,23 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         setLaunchEndedAt(now);
         setLastExitCode(0);
       } catch (e) {
-        setErrorMessage(e instanceof Error ? e.message : String(e));
+        // preflight 期间进程还没登记，kill 必然失败，这是取消的正常路径：
+        // 只写日志，不弹错误框
+        const msg = e instanceof Error ? e.message : String(e);
+        const failedAt = Date.now();
+        setLogs((prev) => [
+          ...prev,
+          {
+            id: ++logIdRef.current,
+            timestamp: new Date(failedAt).toLocaleTimeString(),
+            level: "warn",
+            message: msg,
+          },
+        ]);
         // 即使失败也要重置状态
         setStatus("idle");
         setProgress(null);
+        setLaunchEndedAt(failedAt);
       }
     },
     [status]
@@ -374,6 +418,7 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       setErrorMessage(null);
       setProgress(null);
       log4jParser.reset(); // 重置日志解析器
+      cancelRequestedRef.current = false;
       const now = Date.now();
       gameFullyStartedRef.current = false;
       setLaunchStartedAt(now);
@@ -405,6 +450,57 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         const accountYggdrasilApi = isYggdrasilAccount
           ? selectedProfile.yggdrasilUrl || merged.yggdrasilApi || ""
           : "";
+
+        // 首次启动判定为“未知隔离”时先问一次再定 gameDir：
+        // 猜错会让玩家看到存档、设置“全没了” (PR #106 cqw-acq important 1)
+        const resolution = await invoke<GameDirectoryResolution>(
+          "resolve_game_directory_cmd",
+          {
+            minecraftPath: merged.minecraftPath,
+            versionName: merged.versionName || "",
+            loadType: merged.loadType || "0",
+            loadName: merged.loadName || "",
+          }
+        );
+        if (resolution.needsConfirm) {
+          const choice = await askIsolation(resolution.name);
+          if (choice === null) {
+            // 上一次启动还在等用户选隔离方式，这次直接放弃，别把它的 resolver 顶掉
+            setStatus("idle");
+            addLog("warn", t("launch.provider.isolationPromptBusy"));
+            return;
+          }
+          if (choice === "cancel") {
+            // 不写标记，也不启动；下次还会再问
+            setStatus("idle");
+            addLog("info", t("launch.provider.isolationCancelled"));
+            return;
+          }
+          const useIsolation = choice === "isolated";
+          await invoke("set_instance_isolation_cmd", {
+            minecraftPath: merged.minecraftPath,
+            name: resolution.name,
+            isolated: useIsolation,
+          });
+          // 通知已挂载的页面重新解析目录，否则截图／世界页会继续读旧目录
+          notifyIsolationChanged();
+          addLog(
+            "info",
+            t(
+              useIsolation
+                ? "launch.provider.isolationSetIsolated"
+                : "launch.provider.isolationSetShared",
+              { instance: resolution.name }
+            )
+          );
+        }
+
+        // preflight 里用户可能已经取消；此时进程还没登记，取消标记要自己看
+        // (PR #106 CodeRabbit)
+        if (cancelRequestedRef.current) {
+          addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+          return;
+        }
 
         const result = await invoke<string>("launch_game", {
           minecraftPath: merged.minecraftPath,
@@ -443,7 +539,7 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         addLog("error", `${t("launch.provider.launchFailed")}: ${msg}`);
       }
     },
-    [config, selectedProfile, addLog, t]
+    [config, selectedProfile, addLog, t, askIsolation]
   );
 
   const generateReport = useCallback<() => LaunchAnalysisReport>(
@@ -484,6 +580,8 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       return await invoke<string>("export_launch_report", {
         minecraftPath: config.minecraftPath,
         versionName: config.versionName,
+        loadType: config.loadType || "0",
+        loadName: config.loadName || "",
         launchParameters: lastCommandArgs ?? "",
         accountType: selectedProfile?.authType ?? "offline",
         reportJson,
@@ -518,6 +616,11 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
+      <IsolationConfirmDialog
+        open={isolationPrompt !== null}
+        instanceName={isolationPrompt ?? ""}
+        onChoose={handleIsolationChoice}
+      />
     </LaunchContext.Provider>
   );
 }

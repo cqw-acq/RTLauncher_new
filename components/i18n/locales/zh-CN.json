@@ -187,7 +187,17 @@
       "maximumMemoryMaxMemoryMb": "最大内存: {maxMemory}MB",
       "loaderLoadName": "加载器: {loadName}",
       "gameLaunched": "游戏已启动！",
-      "launchFailed": "启动失败"
+      "launchFailed": "启动失败",
+      "isolationConfirmTitle": "版本隔离确认",
+      "isolationConfirmMessage": "版本「{instance}」的目录里有存档或设置，但启动器没有记录它是否开启版本隔离。\n\n按“版本隔离”启动：游戏读这个版本自己的目录；\n按“根目录”启动：游戏读 .minecraft 根目录（和以前一样，世界列表不会变空）。",
+      "isolationUseIsolated": "版本隔离",
+      "isolationUseRoot": "根目录",
+      "isolationCancel": "取消启动",
+      "isolationCancelled": "已取消启动，未记录隔离方式",
+      "isolationPromptBusy": "上一次启动还在等待隔离方式确认，本次启动已忽略",
+      "launchCancelledBeforeStart": "已在启动前取消",
+      "isolationSetIsolated": "版本隔离：{instance} 已设为隔离",
+      "isolationSetShared": "版本隔离：{instance} 已设为不隔离"
     },
     "chooseAVersionConfigureLaunchSettingsAndBeginYour": "选择版本，配置启动参数，开始你的 Minecraft 之旅",
     "log": {
