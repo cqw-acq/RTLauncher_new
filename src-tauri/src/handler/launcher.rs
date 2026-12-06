@@ -66,11 +66,14 @@ pub async fn launch_game(
 
     let resolved_java_path = match selection {
         JavaSelection::Ready(path) => path,
+        JavaSelection::Unavailable(message) => return Err(message),
         JavaSelection::NeedsDownload {
             major,
             runtime_name,
+            platform,
         } => {
-            let path = download_java_for_launch(&app, major, runtime_name, &java_path).await?;
+            let path =
+                download_java_for_launch(&app, major, runtime_name, platform, &java_path).await?;
             ticket.ensure_not_cancelled()?;
             path
         }
@@ -132,7 +135,11 @@ enum JavaSelection {
     NeedsDownload {
         major: u32,
         runtime_name: &'static str,
+        /// 指定 Mojang 平台（Apple Silicon 上的 x86_64 运行时）；None 为本机架构
+        platform: Option<&'static str>,
     },
+    /// 无法准备可用的 Java（如缺少 Rosetta 2），直接以该错误结束启动
+    Unavailable(String),
 }
 
 /// 根据版本 JSON 与游戏 JAR 推断所需 Java，并在本机查找匹配的安装。
@@ -188,6 +195,13 @@ fn select_java_for_launch(
         version_name, major
     );
 
+    // Apple Silicon 上只有 x86_64 natives 的旧版本：必须用 x86_64 Java（Rosetta 2）
+    if let Some(selection) =
+        java_runtime::select_x86_64_java_if_needed(&version_json_path, java_path, major)
+    {
+        return selection;
+    }
+
     let current_major = crate::handler::java_scanner::validate_java_path(java_path.to_string())
         .ok()
         .map(|inst| inst.major_version);
@@ -223,6 +237,7 @@ fn select_java_for_launch(
         Some(runtime_name) => JavaSelection::NeedsDownload {
             major,
             runtime_name,
+            platform: None,
         },
         None => {
             println!(
@@ -235,11 +250,12 @@ fn select_java_for_launch(
 }
 
 /// 自动下载缺失的 Java 运行时。下载失败时沿用当前 Java 路径（与原行为一致），
-/// 由后续启动步骤给出具体错误。
+/// 由后续启动步骤给出具体错误；指定了平台（x86_64 运行时）时当前 Java 架构不对，直接报错。
 async fn download_java_for_launch(
     app: &tauri::AppHandle,
     major: u32,
     runtime_name: &str,
+    platform: Option<&str>,
     java_path: &str,
 ) -> Result<String, String> {
     println!(
@@ -256,11 +272,12 @@ async fn download_java_for_launch(
         .get_webview_window("main")
         .ok_or_else(|| "无法获取主窗口".to_string())?;
 
-    match crate::handler::java_downloader::download_java_runtime(
+    match crate::handler::java_downloader::download_java_runtime_for_platform(
         runtime_name.to_string(),
         java_download_dir,
         task_id,
         window,
+        platform,
     )
     .await
     {
@@ -268,6 +285,11 @@ async fn download_java_for_launch(
             println!("[启动器] Java 下载成功: {}", result.message);
             Ok(result.java_path)
         }
+        Err(e) if platform.is_some() => Err(format!(
+            "{}: {}",
+            java_runtime::X86_64_JAVA_UNAVAILABLE_ERROR,
+            e
+        )),
         Err(e) => {
             eprintln!(
                 "[启动器] Java 下载失败: {}，将继续使用当前路径 {}",

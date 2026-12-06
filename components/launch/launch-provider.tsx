@@ -15,6 +15,7 @@ import { isTauriRuntime } from "@/lib/tauri-runtime";
 import { log4jParser } from "@/components/launch/log4j-progress-parser";
 import { useI18n } from "@/components/i18n/use-i18n";
 import { analyzeLaunchLogs } from "@/components/launch/launch-analyzer";
+import { localizeLaunchError } from "@/components/launch/launch-errors";
 import type {
   LaunchAnalysisReport,
   LaunchConfig,
@@ -437,10 +438,11 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const endedAt = Date.now();
+        const displayMessage = localizeLaunchError(msg, t);
         setLaunchEndedAt(endedAt);
         setStatus("error");
-        setErrorMessage(msg);
-        addLog("error", `${t("launch.provider.launchFailed")}: ${msg}`);
+        setErrorMessage(displayMessage);
+        addLog("error", `${t("launch.provider.launchFailed")}: ${displayMessage}`);
       }
     },
     [config, selectedProfile, addLog, t]
