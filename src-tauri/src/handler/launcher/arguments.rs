@@ -722,11 +722,14 @@ pub fn build_jvm_arguments(
     window_height: &str,
     custom_jvm_args: &str,
 ) -> Result<String, String> {
+    let game_directory =
+        resolve_game_directory(minecraft_path, version_name, loadType, loadName);
     build_jvm_arguments_inner(
         app,
         minecraft_path,
         java_path,
         wrapper_path,
+        &game_directory,
         max_memory,
         version_name,
         minecraft_version,
@@ -756,6 +759,8 @@ pub(super) enum IsolationState {
     Isolated,
     /// 显式标记为共享根目录
     Shared,
+    /// 游戏在别的自定义目录里，必须让用户确认
+    NeedsConfirm,
     /// 没有任何显式标记，需要向用户确认一次
     Unknown,
 }
@@ -766,6 +771,7 @@ impl IsolationState {
         match self {
             IsolationState::Isolated => "isolated",
             IsolationState::Shared => "shared",
+            IsolationState::NeedsConfirm => "confirm",
             IsolationState::Unknown => "unknown",
         }
     }
@@ -845,7 +851,8 @@ fn read_hmcl_isolation(version_dir: &Path) -> Option<IsolationState> {
     match json.get("gameDirType").and_then(|v| v.as_i64()) {
         Some(0) => Some(IsolationState::Shared),
         Some(1) => Some(IsolationState::Isolated),
-        // 自定义目录：既不一定是实例目录，也不一定是根目录，交给确认
+        // 自定义目录：存档可能在那边，不能悄悄用根目录启动
+        Some(2) => Some(IsolationState::NeedsConfirm),
         _ => None,
     }
 }
@@ -918,8 +925,10 @@ pub(super) fn resolve_game_directory(
 
     match detect_instance_isolation(&isolation_dir) {
         IsolationState::Isolated => isolation_dir,
-        // 没有标记时保持升级前的行为：根目录
-        IsolationState::Shared | IsolationState::Unknown => minecraft_path_buf,
+        // 没有标记 / 自定义目录时保持升级前的行为：根目录，并让上层去确认
+        IsolationState::Shared | IsolationState::NeedsConfirm | IsolationState::Unknown => {
+            minecraft_path_buf
+        }
     }
 }
 
@@ -942,6 +951,7 @@ pub(super) fn build_jvm_arguments_inner(
     minecraft_path: &str,
     java_path: &str,
     wrapper_path: &str,
+    game_directory: &Path,
     max_memory: &str,
     version_name: &str,
     minecraft_version: &str,
@@ -970,8 +980,8 @@ pub(super) fn build_jvm_arguments_inner(
         );
     }
 
-    // 确定实际的游戏目录（用于运行游戏，issue #95）
-    let game_directory = resolve_game_directory(minecraft_path, version_name, loadType, loadName);
+    // 游戏目录由调用方解析一次后传进来，避免这里再查一遍导致
+    // `--gameDir` 和 `run_command` 的 cwd 不一致 (PR #106 CodeRabbit)
 
     // 如果 uuid 为空或不合法，根据玩家名生成离线 UUID
     let uuid = if uuid.is_empty() || !is_valid_uuid(uuid) {
@@ -1741,7 +1751,7 @@ pub(super) fn build_jvm_arguments_inner(
                         .join(format!("{}-natives", version_name)),
                 ),
             )
-            .replace("${game_directory}", &format_path(game_directory.clone()))
+            .replace("${game_directory}", &format_path(game_directory.to_path_buf()))
             .replace(
                 "${assets_root}",
                 &format_path(minecraft_path_buf.join("assets")),
@@ -2371,7 +2381,14 @@ pub(super) fn build_jvm_arguments_inner(
     }
 
     if !wrapper_path.is_empty() {
-        let wrapper_abs = format_path(PathBuf::from(wrapper_path));
+        // Java 现在在游戏目录里启动，相对路径的 wrapper 要按 .minecraft 根目录解析，
+        // 否则隔离实例会去 versions/<name> 里找 (PR #106 CodeRabbit)
+        let wrapper = PathBuf::from(wrapper_path);
+        let wrapper_abs = if wrapper.is_absolute() {
+            format_path(wrapper)
+        } else {
+            format_path(minecraft_path_buf.join(wrapper))
+        };
         args.push("-jar".to_string());
         args.push(wrapper_abs);
     }
@@ -2436,7 +2453,7 @@ pub(super) fn build_jvm_arguments_inner(
         }
         // 特判：处理 --game-dir 参数，确保游戏目录正确设置
         else if arg == "--game-dir" && i + 1 < game_args_vec.len() {
-            let game_dir = format_path(game_directory.clone());
+            let game_dir = format_path(game_directory.to_path_buf());
             forwarded_args.push(arg.clone());
             forwarded_args.push(game_dir);
             i += 1; // 跳过原值
@@ -3136,11 +3153,11 @@ mod isolation_tests {
         fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 0}"#).unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
 
-        // 2 = CUSTOM：目录由 gameDir 决定，交确认
+        // 2 = CUSTOM：存档可能在别的目录，必须确认
         fs::write(&cfg, r#"{"usesGlobal": false, "gameDirType": 2}"#).unwrap();
         assert_eq!(
             detect_instance_isolation(&version_dir),
-            IsolationState::Unknown
+            IsolationState::NeedsConfirm
         );
 
         // usesGlobal = true 时整份设置不生效

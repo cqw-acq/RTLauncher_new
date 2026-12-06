@@ -164,11 +164,12 @@ export function createResourcePage(config: ResourcePageConfig): React.FC {
       directoryNavigation,
     );
 
-    // 游戏目录还在解析时也留在加载页，否则会先闪一下「未配置」
-    // (PR #106 cqw-acq nit 6)
+    // 游戏目录还在解析时也留在加载页，否则会先闪一下「未配置」；
+    // 这一条不受 1.2s 超时影响 (PR #106 cqw-acq nit 6 / CodeRabbit)
     if (
       !configLoaded ||
-      (configLoaded && !preparingTimeout && (instancesScanning || !instanceDirResolved))
+      !instanceDirResolved ||
+      (configLoaded && !preparingTimeout && instancesScanning)
     ) {
       return (
         <motion.div
