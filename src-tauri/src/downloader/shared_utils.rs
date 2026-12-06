@@ -262,6 +262,80 @@ fn dircpy(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 库条目的去重键：`(坐标键, 是否为 natives 条目, rules 签名)`。
+///
+/// 原版 JSON 会用同一个 `group:artifact` 声明多个平台变体，例如 1.12.2 的
+/// `org.lwjgl.lwjgl:lwjgl:2.9.4-nightly`（rules 排除 osx）与 `2.9.2-nightly`（仅 osx），
+/// 1.13–1.18 的 LWJGL `3.2.2`（排除 osx）与 `3.2.1`（仅 osx），后者还会用同一个
+/// 名字分别声明 jar 条目和 natives 条目。只按 `group:artifact` 去重会把这些平台
+/// 变体当成重复项丢掉，所以键里必须带上 rules 和 natives 信息。
+type LibraryKey = (String, bool, Option<String>);
+
+/// 坐标键：`group:artifact[:classifier]`，不含版本号，
+/// 这样加载器声明的同名库仍能覆盖原版中的旧版本。
+fn library_coordinate_key(lib: &Value) -> Option<String> {
+    if let Some(name) = lib.get("name").and_then(|v| v.as_str()) {
+        let parts: Vec<&str> = name.split(':').collect();
+        return Some(match parts.len() {
+            3 => format!("{}:{}", parts[0], parts[1]),
+            4 => format!("{}:{}:{}", parts[0], parts[1], parts[3]),
+            _ => name.to_string(),
+        });
+    }
+    let path = lib
+        .get("downloads")
+        .and_then(|d| d.get("artifact"))
+        .and_then(|a| a.get("path"))
+        .and_then(|p| p.as_str())?;
+    let parts: Vec<&str> = path.split('/').collect();
+    Some(if parts.len() >= 3 {
+        parts[..parts.len() - 2].join("/")
+    } else {
+        path.to_string()
+    })
+}
+
+/// rules 签名：没有 rules（对所有平台生效）时为 `None`。
+fn library_rules_signature(lib: &Value) -> Option<String> {
+    lib.get("rules")
+        .and_then(|r| r.as_array())
+        .filter(|r| !r.is_empty())
+        .map(|r| Value::Array(r.clone()).to_string())
+}
+
+fn library_key(lib: &Value) -> Option<LibraryKey> {
+    let coordinate = library_coordinate_key(lib)?;
+    Some((
+        coordinate,
+        lib.get("natives").is_some(),
+        library_rules_signature(lib),
+    ))
+}
+
+/// 合并加载器与原版的 libraries：加载器的库在前，并覆盖原版中的同名库。
+///
+/// 一个条目被视为重复并跳过，当且仅当之前已经收录了坐标相同、natives 属性相同，
+/// 并且 rules 相同或没有 rules（对所有平台生效）的条目。
+/// 因此加载器的通用库仍能替换原版的同名库，而原版中按平台区分的变体
+/// （例如只在 macOS 上使用的 LWJGL 2.9.2）会被完整保留。
+fn merge_library_lists(loader_libs: &[Value], vanilla_libs: &[Value]) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::with_capacity(loader_libs.len() + vanilla_libs.len());
+    let mut seen: std::collections::HashSet<LibraryKey> = std::collections::HashSet::new();
+    for lib in loader_libs.iter().chain(vanilla_libs.iter()) {
+        let Some(key) = library_key(lib) else {
+            merged.push(lib.clone());
+            continue;
+        };
+        let universal = (key.0.clone(), key.1, None);
+        if seen.contains(&key) || seen.contains(&universal) {
+            continue;
+        }
+        seen.insert(key);
+        merged.push(lib.clone());
+    }
+    merged
+}
+
 /// 合并原版和 ModLoader 的 version.json 到实例目录
 /// 
 /// 用于 ModLoader 下载后，将两个版本的 JSON 合并为一个实例，
@@ -429,75 +503,18 @@ pub fn merge_version_jsons_to_instance(
                 obj.insert(k.clone(), v.clone());
             }
         }
-        let mut merged_libs: Vec<Value> = Vec::new();
-        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let extract_gac = |name: &str| -> String {
-            let parts: Vec<&str> = name.split(':').collect();
-            match parts.len() {
-                3 => {
-                    format!("{}:{}", parts[0], parts[1])
-                }
-                4 => {
-                    format!("{}:{}:{}", parts[0], parts[1], parts[3])
-                }
-                _ => name.to_string(),
-            }
-        };
-        let extract_path_key = |path: &str| -> String {
-            let parts: Vec<&str> = path.split('/').collect();
-            if parts.len() >= 3 {
-                let take = parts.len() - 2;
-                parts[..take].join("/")
-            } else {
-                path.to_string()
-            }
-        };
-        if let Some(loader_obj) = loader.as_ref().and_then(|v| v.as_object()) {
-            if let Some(libs) = loader_obj.get("libraries").and_then(|v| v.as_array()) {
-                for lib in libs {
-                    if let Some(name) = lib.get("name").and_then(|v| v.as_str()) {
-                        let key = extract_gac(name);
-                        if seen_keys.insert(key) {
-                            merged_libs.push(lib.clone());
-                        }
-                    } else if let Some(artifact_path) = lib
-                        .get("downloads")
-                        .and_then(|d| d.get("artifact"))
-                        .and_then(|a| a.get("path"))
-                        .and_then(|p| p.as_str())
-                    {
-                        let key = extract_path_key(artifact_path);
-                        if seen_keys.insert(key) {
-                            merged_libs.push(lib.clone());
-                        }
-                    } else {
-                        merged_libs.push(lib.clone());
-                    }
-                }
-            }
-        }
-        if let Some(libs) = obj.get("libraries").and_then(|v| v.as_array()) {
-            for lib in libs {
-                if let Some(name) = lib.get("name").and_then(|v| v.as_str()) {
-                    let key = extract_gac(name);
-                    if seen_keys.insert(key) {
-                        merged_libs.push(lib.clone());
-                    }
-                } else if let Some(artifact_path) = lib
-                    .get("downloads")
-                    .and_then(|d| d.get("artifact"))
-                    .and_then(|a| a.get("path"))
-                    .and_then(|p| p.as_str())
-                {
-                    let key = extract_path_key(artifact_path);
-                    if seen_keys.insert(key) {
-                        merged_libs.push(lib.clone());
-                    }
-                } else {
-                    merged_libs.push(lib.clone());
-                }
-            }
-        }
+        let loader_libs = loader
+            .as_ref()
+            .and_then(|v| v.get("libraries"))
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let vanilla_libs = obj
+            .get("libraries")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let merged_libs = merge_library_lists(loader_libs, vanilla_libs);
         obj.insert("libraries".to_string(), Value::Array(merged_libs));
     }
 
@@ -762,4 +779,240 @@ pub fn create_vanilla_instance(
 
     println!("[Instance] 原版实例创建完成: {}", instance_name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_library_lists, merge_version_jsons_to_instance};
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::Path;
+
+    /// E2E 测试中实际下载到的原版 1.12.2 version.json（piston-meta 原样）。
+    const VANILLA_1_12_2: &str = include_str!("testdata/1.12.2.json");
+
+    fn vanilla_1_12_2() -> Value {
+        serde_json::from_str(VANILLA_1_12_2).expect("fixture 1.12.2.json 是合法 JSON")
+    }
+
+    fn libraries(v: &Value) -> Vec<Value> {
+        v.get("libraries")
+            .and_then(|l| l.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn rules_mention_osx(lib: &Value) -> bool {
+        lib.get("rules")
+            .and_then(|r| r.as_array())
+            .is_some_and(|rules| {
+                rules.iter().any(|rule| {
+                    rule.get("os")
+                        .and_then(|os| os.get("name"))
+                        .and_then(|n| n.as_str())
+                        == Some("osx")
+                })
+            })
+    }
+
+    fn write_version_json(root: &Path, id: &str, value: &Value) {
+        let dir = root.join("versions").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{}.json", id)),
+            serde_json::to_string_pretty(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_version_json(root: &Path, id: &str) -> Value {
+        let path = root.join("versions").join(id).join(format!("{}.json", id));
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// 合并结果必须原样包含原版中每一个带 osx 规则的库条目。
+    fn assert_keeps_every_osx_entry(vanilla: &Value, merged: &Value) {
+        let merged_libs = libraries(merged);
+        let osx_entries: Vec<Value> = libraries(vanilla)
+            .into_iter()
+            .filter(rules_mention_osx)
+            .collect();
+        assert!(
+            osx_entries.len() >= 6,
+            "fixture 应包含 2.9.4 / 2.9.2 两组 LWJGL 以及 java-objc-bridge 的 osx 规则条目"
+        );
+        for entry in &osx_entries {
+            assert!(
+                merged_libs.contains(entry),
+                "合并结果丢失了原版条目: {}",
+                entry
+            );
+        }
+    }
+
+    fn count_named(libs: &[Value], name: &str) -> usize {
+        libs.iter()
+            .filter(|l| l.get("name").and_then(|n| n.as_str()) == Some(name))
+            .count()
+    }
+
+    #[test]
+    fn optifine_merge_keeps_macos_only_lwjgl_entries() {
+        // build_optifine_version_json 生成的 loader json = 原版 json 全量拷贝
+        // + 前置 OptiFine 库 + inheritsFrom，这里按同样的形状构造。
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let vanilla = vanilla_1_12_2();
+        write_version_json(root, "1.12.2", &vanilla);
+
+        let mut optifine = vanilla.clone();
+        {
+            let obj = optifine.as_object_mut().unwrap();
+            obj.insert("id".into(), json!("1.12.2-OptiFine-HD_U_G5"));
+            obj.insert("inheritsFrom".into(), json!("1.12.2"));
+            obj.insert(
+                "mainClass".into(),
+                json!("net.minecraft.launchwrapper.Launch"),
+            );
+            let mut libs = vec![
+                json!({ "name": "optifine:OptiFine:1.12.2_HD_U_G5" }),
+                json!({ "name": "optifine:launchwrapper-of:2.2" }),
+            ];
+            libs.extend(libraries(&vanilla));
+            obj.insert("libraries".into(), Value::Array(libs));
+        }
+        write_version_json(root, "1.12.2-OptiFine-HD_U_G5", &optifine);
+
+        merge_version_jsons_to_instance(
+            "e2e-optifine-1.12.2",
+            "1.12.2",
+            "1.12.2-OptiFine-HD_U_G5",
+            "optifine",
+            root,
+        )
+        .unwrap();
+
+        let merged = read_version_json(root, "e2e-optifine-1.12.2");
+        assert_keeps_every_osx_entry(&vanilla, &merged);
+        let merged_libs = libraries(&merged);
+        assert_eq!(
+            merged_libs[0].get("name").and_then(|n| n.as_str()),
+            Some("optifine:OptiFine:1.12.2_HD_U_G5"),
+            "加载器库应排在最前"
+        );
+        // loader json 已含全量原版库，合并后原版库应恰好出现一次。
+        assert_eq!(merged_libs.len(), libraries(&vanilla).len() + 2);
+    }
+
+    #[test]
+    fn forge_merge_keeps_macos_only_lwjgl_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let vanilla = vanilla_1_12_2();
+        write_version_json(root, "1.12.2", &vanilla);
+        let forge = json!({
+            "id": "1.12.2-forge-1.12.2-14.23.5.2864",
+            "inheritsFrom": "1.12.2",
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "minecraftArguments": "--tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker",
+            "libraries": [
+                { "name": "net.minecraftforge:forge:1.12.2-14.23.5.2864" },
+                { "name": "net.minecraft:launchwrapper:1.12" },
+                { "name": "org.apache.logging.log4j:log4j-api:2.15.0" }
+            ]
+        });
+        write_version_json(root, "1.12.2-forge-1.12.2-14.23.5.2864", &forge);
+
+        merge_version_jsons_to_instance(
+            "e2e-forge-1.12.2",
+            "1.12.2",
+            "1.12.2-forge-1.12.2-14.23.5.2864",
+            "forge",
+            root,
+        )
+        .unwrap();
+
+        let merged = read_version_json(root, "e2e-forge-1.12.2");
+        assert_keeps_every_osx_entry(&vanilla, &merged);
+        let merged_libs = libraries(&merged);
+        // 加载器声明的 log4j 仍然覆盖原版的旧版本。
+        assert_eq!(
+            count_named(&merged_libs, "org.apache.logging.log4j:log4j-api:2.15.0"),
+            1
+        );
+        assert_eq!(
+            count_named(&merged_libs, "org.apache.logging.log4j:log4j-api:2.8.1"),
+            0
+        );
+        // 同名的 jar 条目与 natives 条目都要保留（text2speech 的 natives 只在后一个条目里）。
+        assert_eq!(count_named(&merged_libs, "com.mojang:text2speech:1.10.3"), 2);
+    }
+
+    #[test]
+    fn fabric_merge_keeps_every_lwjgl3_platform_variant_of_1_16_5() {
+        // piston-meta 原样的 1.16.5 version.json：LWJGL 3.2.1（仅 osx）与 3.2.2（排除 osx）
+        // 同名不同版本，且各自还有一个同名的 natives 条目。旧实现只按 group:artifact
+        // 去重，会丢掉 3.2.2（Windows/Linux 的 classpath）和全部 natives 条目。
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let vanilla: Value =
+            serde_json::from_str(include_str!("testdata/1.16.5.json")).unwrap();
+        write_version_json(root, "1.16.5", &vanilla);
+        let fabric = json!({
+            "id": "fabric-loader-0.16.10-1.16.5",
+            "inheritsFrom": "1.16.5",
+            "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            "arguments": { "game": [], "jvm": [] },
+            "libraries": [
+                { "name": "net.fabricmc:intermediary:1.16.5", "url": "https://maven.fabricmc.net/" },
+                { "name": "net.fabricmc:fabric-loader:0.16.10", "url": "https://maven.fabricmc.net/" }
+            ]
+        });
+        write_version_json(root, "1.16.5-fabric", &fabric);
+
+        merge_version_jsons_to_instance("fabric-1.16.5", "1.16.5", "1.16.5-fabric", "fabric", root)
+            .unwrap();
+
+        let merged_libs = libraries(&read_version_json(root, "fabric-1.16.5"));
+        let vanilla_libs = libraries(&vanilla);
+        let lwjgl_variants = vanilla_libs
+            .iter()
+            .filter(|l| {
+                l.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| n.starts_with("org.lwjgl:"))
+            })
+            .count();
+        assert_eq!(lwjgl_variants, 28, "fixture 应是 7 个模块 × 2 个版本 × (jar + natives)");
+        for lib in &vanilla_libs {
+            assert!(merged_libs.contains(lib), "合并结果丢失了原版条目: {}", lib);
+        }
+        assert_eq!(merged_libs.len(), vanilla_libs.len() + 2);
+    }
+
+    #[test]
+    fn universal_loader_library_still_overrides_vanilla_versions() {
+        let vanilla = vec![
+            json!({ "name": "com.google.guava:guava:21.0" }),
+            json!({
+                "name": "org.ow2.asm:asm:9.1",
+                "rules": [{ "action": "allow", "os": { "name": "osx" } }]
+            }),
+        ];
+        let loader = vec![
+            json!({ "name": "com.google.guava:guava:31.1-jre" }),
+            json!({ "name": "org.ow2.asm:asm:9.6" }),
+        ];
+        assert_eq!(merge_library_lists(&loader, &vanilla), loader);
+    }
+
+    #[test]
+    fn exact_duplicates_are_still_removed() {
+        let lib = json!({
+            "name": "org.lwjgl.lwjgl:lwjgl:2.9.2-nightly-20140822",
+            "rules": [{ "action": "allow", "os": { "name": "osx" } }]
+        });
+        let merged = merge_library_lists(&[lib.clone()], &[lib.clone(), lib.clone()]);
+        assert_eq!(merged, vec![lib]);
+    }
 }
