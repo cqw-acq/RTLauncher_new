@@ -266,8 +266,8 @@ fn dircpy(src: &Path, dst: &Path) -> std::io::Result<()> {
 ///
 /// 原版 JSON 会用同一个 `group:artifact` 声明多个平台变体，例如 1.12.2 的
 /// `org.lwjgl.lwjgl:lwjgl:2.9.4-nightly`（rules 排除 osx）与 `2.9.2-nightly`（仅 osx），
-/// 1.13–1.18 的 LWJGL `3.2.2`（排除 osx）与 `3.2.1`（仅 osx），后者还会用同一个
-/// 名字分别声明 jar 条目和 natives 条目。只按 `group:artifact` 去重会把这些平台
+/// 1.14–1.18.2 的 LWJGL `3.2.2`（排除 osx）与 `3.2.1`（仅 osx），二者还各有一个同
+/// 名的 natives 条目。只按 `group:artifact` 去重会把这些平台
 /// 变体当成重复项丢掉，所以键里必须带上 rules 和 natives 信息。
 type LibraryKey = (String, bool, Option<String>);
 
