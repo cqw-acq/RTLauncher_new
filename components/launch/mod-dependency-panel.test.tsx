@@ -47,7 +47,7 @@ function buttons() {
 describe("ModDependencyPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    state.instance = { instanceDir: "/a/versions/a", selectedInstance, loading: false };
+    state.instance = { instanceDir: "/a/versions/a", resolved: true, selectedInstance, loading: false };
     invokeMock.mockImplementation(async (command) => {
       switch (command) {
         case "get_mod_dependencies_analysis":
@@ -82,7 +82,7 @@ describe("ModDependencyPanel", () => {
     expect(buttons().every((button) => !button.disabled)).toBe(true);
 
     // A rescan of the same directory keeps what is known about it.
-    state.instance = { instanceDir: "/a/versions/a", selectedInstance: null, loading: true };
+    state.instance = { instanceDir: "/a/versions/a", resolved: true, selectedInstance: null, loading: true };
     invokeMock.mockClear();
     rerender(<ModDependencyPanel />);
     screen.getByText("sodium");
@@ -93,7 +93,7 @@ describe("ModDependencyPanel", () => {
     }
 
     // The game directory changes: the new path is known, its instances are not.
-    state.instance = { instanceDir: "/b/versions/a", selectedInstance: null, loading: true };
+    state.instance = { instanceDir: "/b/versions/a", resolved: true, selectedInstance: null, loading: true };
     rerender(<ModDependencyPanel />);
     expect(screen.queryByText("sodium")).toBeNull();
     screen.getByText("launch.modDeps.analyzing");
@@ -104,7 +104,7 @@ describe("ModDependencyPanel", () => {
     expect(invokeMock.mock.calls.filter(([name]) => name !== "analyze_loader_logs")).toEqual([]);
 
     // Once scanned, everything refers to the new directory and its instance.
-    state.instance = { instanceDir: "/b/versions/a", selectedInstance, loading: false };
+    state.instance = { instanceDir: "/b/versions/a", resolved: true, selectedInstance, loading: false };
     rerender(<ModDependencyPanel />);
     await waitFor(() => expect(callsFor("get_mod_dependencies_analysis")).toEqual([{ instanceDir: "/b/versions/a" }]));
     await waitFor(() => expect(buttons().every((button) => !button.disabled)).toBe(true));
@@ -145,7 +145,7 @@ describe("ModDependencyPanel", () => {
   });
 
   describe("after a switch to another directory", () => {
-    const inB = { instanceDir: "/b/versions/b", selectedInstance, loading: false };
+    const inB = { instanceDir: "/b/versions/b", resolved: true, selectedInstance, loading: false };
 
     /** Answers for /a are held back until `answer` is called; /b has its own. */
     function holdBackA() {

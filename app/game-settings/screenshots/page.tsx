@@ -18,7 +18,7 @@ export default function GameSettingsScreenshots() {
   const { config, configLoaded } = useLaunchContext();
   // 用和启动一致的目录判定：隔离实例读 versions/<name>，非隔离读 .minecraft 根目录
   // (PR #106 cqw-acq 已有问题 3)
-  const { instanceDir } = useInstancePath();
+  const { instanceDir, resolved: instanceDirResolved, resolveError } = useInstancePath();
   const [screenshots, setScreenshots] = useState<ScreenshotFile[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -29,7 +29,10 @@ export default function GameSettingsScreenshots() {
   const screenshotsDir = instanceDir ? `${instanceDir}/screenshots` : undefined;
 
   useEffect(() => {
-    if (!configLoaded || !screenshotsDir) {
+    // 目录还在解析时保持加载态，否则会先闪一下空列表
+    if (!configLoaded || !instanceDirResolved) return;
+
+    if (!screenshotsDir) {
       const timer = window.setTimeout(() => setLoading(false), 0);
       return () => window.clearTimeout(timer);
     }
@@ -57,7 +60,7 @@ export default function GameSettingsScreenshots() {
     };
 
     loadScreenshots();
-  }, [configLoaded, screenshotsDir]);
+  }, [configLoaded, instanceDirResolved, screenshotsDir]);
 
   const getImageBase64 = async (path: string): Promise<string> => {
     if (imageCache[path]) return imageCache[path];
@@ -171,10 +174,10 @@ export default function GameSettingsScreenshots() {
           <div className="flex h-full items-center justify-center">
             <div className="size-8 border-2 border-border border-t-foreground rounded-full animate-spin" />
           </div>
-        ) : error ? (
+        ) : error || resolveError ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
             <p className="text-sm font-medium">加载截图失败</p>
-            <p className="text-xs text-muted-foreground">{error}</p>
+            <p className="text-xs text-muted-foreground">{error ?? resolveError}</p>
           </div>
         ) : screenshots.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
