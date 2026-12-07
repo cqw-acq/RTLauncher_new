@@ -466,11 +466,12 @@ async fn search_modrinth_project(query: &str, mc_version: &str, loader: &str) ->
     Some((slug, title))
 }
 
-/// The version of a Modrinth project (id or slug) to install on this instance:
+/// The version of a Modrinth project (id or slug; `None` when only the pinned
+/// version is known) to install on this instance:
 /// the pinned version when it fits, else by exact Minecraft version and loader,
 /// release before beta before alpha. Same rule as the download page.
 async fn modrinth_candidate(
-    project: &str,
+    project: Option<&str>,
     pinned_version: Option<&str>,
     identity: Option<(String, String)>,
     query: &str,
@@ -480,7 +481,7 @@ async fn modrinth_candidate(
     let client = modrinth_client().await;
     let version = mod_links::resolve_modrinth_dependency_version(
         &client,
-        Some(project),
+        project,
         pinned_version,
         mc_version,
         loader,
@@ -493,7 +494,7 @@ async fn modrinth_candidate(
     let project_id = version
         .get("project_id")
         .and_then(|id| id.as_str())
-        .unwrap_or(project)
+        .or(project)?
         .to_string();
     let (slug, title) = match identity {
         Some(identity) => identity,
@@ -510,7 +511,7 @@ async fn modrinth_candidate(
         loaders: json_strings(&version, "loaders"),
         version_number: version.get("version_number").and_then(|v| v.as_str()).map(str::to_owned),
         project_id: Some(project_id),
-        file_sha1: mod_links::modrinth_file_sha1s(&version),
+        file_sha1: mod_links::modrinth_runtime_sha1(&version).into_iter().collect(),
     };
     Some((result, version))
 }
@@ -518,7 +519,7 @@ async fn modrinth_candidate(
 async fn search_modrinth(query: &str, mc_version: &str, loader: &str) -> Option<ModSearchResult> {
     let (slug, title) = search_modrinth_project(query, mc_version, loader).await?;
     let project = slug.clone();
-    modrinth_candidate(&project, None, Some((slug, title)), query, mc_version, loader)
+    modrinth_candidate(Some(&project), None, Some((slug, title)), query, mc_version, loader)
         .await
         .map(|(result, _)| result)
 }
@@ -699,9 +700,16 @@ pub fn check_mod_installed(instance_dir: String, mod_id: String) -> Result<bool,
     if !mods_dir.exists() {
         return Ok(false);
     }
-    let mods = parse_mods_in_dir(mods_dir.to_string_lossy().to_string());
-    let target = mod_id.to_ascii_lowercase();
-    Ok(mods.iter().any(|m| m.mod_id.to_ascii_lowercase() == target))
+    Ok(find_installed_mod_id(&InstalledModIndex::scan(&mods_dir), &mod_id).is_some())
+}
+
+/// The installed mod that declares (or `provides`) exactly `mod_id`. A similar
+/// name may be another mod.
+fn find_installed_mod_id(index: &InstalledModIndex, mod_id: &str) -> Option<InstalledMatch> {
+    index.find_exact(&ModCandidateIdentity {
+        names: vec![mod_id.to_string()],
+        ..Default::default()
+    })
 }
 
 enum InstallOutcome {
@@ -715,7 +723,6 @@ fn candidate_identity(result: &ModSearchResult) -> ModCandidateIdentity {
         modrinth_project_id: if result.source == "modrinth" { result.project_id.clone() } else { None },
         names: vec![result.slug.clone()],
         sha1: result.file_sha1.clone(),
-        file_name: result.file_name.clone(),
     }
 }
 
@@ -773,39 +780,130 @@ fn mods_dir_lock(mods_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     Arc::clone(locks.entry(key).or_default())
 }
 
-/// Makes `temp` available as `target`, never replacing an existing file.
-fn publish_without_overwrite(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(temp, target) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
-        // No hard links on this file system: copy instead.
-        Err(_) => {}
+type MoveFile = fn(&Path, &Path) -> std::io::Result<()>;
+
+/// Ways to give a file its final name without replacing an existing one, best
+/// first. Each works on a complete file in the same directory, so the target
+/// never holds part of a jar. File systems without hard links (FAT, exFAT, some
+/// network shares) use the second one.
+const MOVES_WITHOUT_OVERWRITE: [MoveFile; 3] = [hard_link_file, rename_exclusive, rename_if_absent];
+
+/// Moves the finished download `temp` to `target`, never replacing an existing
+/// file. `temp` may still exist afterwards.
+fn publish_without_overwrite(temp: &Path, target: &Path, moves: &[MoveFile]) -> std::io::Result<()> {
+    sync_file(temp)?;
+    let mut last_error = std::io::Error::from(std::io::ErrorKind::Unsupported);
+    for move_file in moves {
+        match move_file(temp, target) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+            Err(error) => last_error = error,
+        }
     }
-    let mut input = std::fs::File::open(temp)?;
-    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
-    let copied = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-    if copied.is_err() {
-        drop(output);
-        let _ = std::fs::remove_file(target);
+    Err(last_error)
+}
+
+/// Flushes a file to disk. Some network file systems cannot; that is no reason
+/// to refuse the file.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    // Windows needs write access for this.
+    let result = std::fs::OpenOptions::new().write(true).open(path)?.sync_all();
+    #[cfg(unix)]
+    if let Err(error) = &result {
+        let unsupported = [libc::ENOTSUP, libc::ENOSYS, libc::EINVAL, libc::ENOTTY];
+        if error.raw_os_error().map(|code| unsupported.contains(&code)).unwrap_or(false) {
+            return Ok(());
+        }
     }
-    copied
+    result
+}
+
+fn hard_link_file(temp: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(temp, target)
+}
+
+/// Renames without replacing, atomically.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_exclusive(temp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } as i64;
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } as i64;
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Renames without replacing, atomically (`std::fs::rename` would replace).
+#[cfg(windows)]
+fn rename_exclusive(temp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    // MOVEFILE_WRITE_THROUGH, without MOVEFILE_REPLACE_EXISTING.
+    const FLAGS: u32 = 0x8;
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+    if unsafe { MoveFileExW(wide(temp).as_ptr(), wide(target).as_ptr(), FLAGS) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn rename_exclusive(_temp: &Path, _target: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Last resort where the file system offers nothing atomic: a file another
+/// program creates between the check and the rename would be replaced. Other
+/// installs of this launcher wait for the directory's lock.
+fn rename_if_absent(temp: &Path, target: &Path) -> std::io::Result<()> {
+    if target.symlink_metadata().is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(temp, target)
+}
+
+/// Whether the file at `path` is the mod `downloaded`, judged by its content.
+fn same_mod_at(path: &Path, downloaded: &ModCandidateIdentity) -> Option<InstalledMatch> {
+    let mut existing = InstalledModIndex::default();
+    existing.add_jar("", mod_links::file_sha1(path).as_deref(), &mod_links::jar_mod_ids(path));
+    existing.find_exact(downloaded)
 }
 
 /// Installs `result` into `mods_dir` unless the same mod is already there.
 ///
 /// The file is downloaded under a temporary name and the mod ids it declares
-/// are compared with the installed ones. That also catches a mod that is
-/// installed under another slug or was downloaded from the other platform. The
-/// final check and the publication happen under the directory's lock, against
-/// what is on disk by then: another install may have finished since `index` was
-/// loaded.
+/// are compared with the installed ones, exactly: a similar name or an equal
+/// file name is no proof. That also catches a mod that is installed under another
+/// slug or was downloaded from the other platform. The final check and the
+/// publication happen under the directory's lock, against what is on disk by
+/// then: another install may have finished since `index` was loaded.
 async fn install_mod_candidate(
     mods_dir: &Path,
     index: &mut InstalledModIndex,
     result: &ModSearchResult,
 ) -> InstallOutcome {
     let identity = candidate_identity(result);
-    if let Some(found) = index.find(&identity) {
+    if let Some(found) = index.find_exact(&identity) {
         return InstallOutcome::AlreadyInstalled(found);
     }
     let Some(url) = result.download_url.as_deref() else {
@@ -836,7 +934,6 @@ async fn install_mod_candidate(
         modrinth_project_id: identity.modrinth_project_id.clone(),
         names: mod_ids.clone(),
         sha1: vec![sha1.clone()],
-        file_name: None,
     };
 
     let lock = mods_dir_lock(mods_dir);
@@ -847,25 +944,24 @@ async fn install_mod_candidate(
         Ok(appeared) => index.merge(appeared),
         Err(error) => return InstallOutcome::Failed(format!("检查已安装模组失败: {}", error)),
     }
-    if let Some(found) = index.find(&downloaded).or_else(|| index.find(&identity)) {
+    if let Some(found) = index.find_exact(&downloaded).or_else(|| index.find_exact(&identity)) {
         return InstallOutcome::AlreadyInstalled(found);
     }
     let final_path = mods_dir.join(&file_name);
-    match publish_without_overwrite(&temp.path, &final_path) {
+    match publish_without_overwrite(&temp.path, &final_path, &MOVES_WITHOUT_OVERWRITE) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return InstallOutcome::AlreadyInstalled(InstalledMatch::unidentified(format!(
-                "同名文件已存在: {}",
-                file_name
-            )));
+            return match same_mod_at(&final_path, &downloaded) {
+                Some(found) => InstallOutcome::AlreadyInstalled(found),
+                None => InstallOutcome::Failed(format!("同名文件已存在但不是这个模组: {}", file_name)),
+            };
         }
         Err(error) => return InstallOutcome::Failed(format!("保存文件失败: {}", error)),
     }
     let mut installed = identity;
     installed.names.extend(mod_ids);
     installed.sha1.push(sha1);
-    installed.file_name = Some(file_name.clone());
-    index.record(&installed);
+    index.record_file(&installed, &file_name);
     InstallOutcome::Installed {
         path: final_path.to_string_lossy().to_string(),
         file_name,
@@ -882,28 +978,18 @@ pub async fn auto_download_missing_dependency(
     let mods_dir = Path::new(&instance_dir).join("mods");
     std::fs::create_dir_all(&mods_dir).map_err(|e| format!("创建mods目录失败: {}", e))?;
 
-    // 快速本地检查：如果已经安装该模组，直接返回成功（不发起网络请求）
-    {
-        let mods = parse_mods_in_dir(mods_dir.to_string_lossy().to_string());
-        let target = mod_id.to_ascii_lowercase();
-        if let Some(existing) = mods.iter().find(|m| m.mod_id.to_ascii_lowercase() == target) {
-            return Ok(DependencyDownloadResult {
-                mod_id: mod_id.clone(),
-                source: "local".to_string(),
-                success: true,
-                message: format!("模组已存在，无需下载: {} v{}", existing.name, existing.version),
-                file_path: None,
-            });
-        }
+    // 先只看本地文件（mod id / provides），命中就不发起网络请求
+    let scan_dir = mods_dir.clone();
+    let mut index = tokio::task::spawn_blocking(move || InstalledModIndex::scan(&scan_dir))
+        .await
+        .map_err(|e| format!("扫描mods目录失败: {}", e))?;
+    if let Some(found) = find_installed_mod_id(&index, &mod_id) {
+        return Ok(already_installed_result(&mod_id, &mod_id, &found.reason));
     }
-
-    // 完整检查：provides / quilt.mod.json / 文件哈希 / Modrinth 项目
-    let mut index = mod_links::load_installed_mod_index(vec![mods_dir.clone()]).await;
-    let requested = ModCandidateIdentity {
-        names: vec![mod_id.clone()],
-        ..Default::default()
-    };
-    if let Some(found) = index.find(&requested) {
+    // 再补上 Modrinth 项目信息
+    let client = modrinth_client().await;
+    mod_links::enrich_installed_index_with_modrinth(&client, &mut index).await;
+    if let Some(found) = find_installed_mod_id(&index, &mod_id) {
         return Ok(already_installed_result(&mod_id, &mod_id, &found.reason));
     }
 
@@ -1024,14 +1110,22 @@ pub struct ApiDependency {
     pub curseforge_mod_id: Option<i64>,
 }
 
+impl ApiDependency {
+    /// Known by a Modrinth version id alone, because its project could not be
+    /// looked up. It cannot be compared with installed mods.
+    fn is_version_only(&self) -> bool {
+        self.modrinth_project_id.is_none() && self.modrinth_version_id.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModWithDeps {
     pub search_result: ModSearchResult,
     pub dependencies: Vec<ApiDependency>,
 }
 
-async fn modrinth_version_project(client: &reqwest::Client, version_id: &str) -> Option<String> {
-    let url = format!("https://api.modrinth.com/v2/version/{}", urlencoding::encode(version_id));
+async fn modrinth_version_project(client: &reqwest::Client, api_base: &str, version_id: &str) -> Option<String> {
+    let url = format!("{}/v2/version/{}", api_base, urlencoding::encode(version_id));
     let response = get_with_retry(
         client,
         &url,
@@ -1046,6 +1140,7 @@ async fn modrinth_version_project(client: &reqwest::Client, version_id: &str) ->
 
 async fn modrinth_project_slugs(
     client: &reqwest::Client,
+    api_base: &str,
     project_ids: &[String],
 ) -> std::collections::HashMap<String, String> {
     let mut slugs = std::collections::HashMap::new();
@@ -1053,7 +1148,8 @@ async fn modrinth_project_slugs(
         return slugs;
     }
     let url = format!(
-        "https://api.modrinth.com/v2/projects?ids={}",
+        "{}/v2/projects?ids={}",
+        api_base,
         urlencoding::encode(&serde_json::json!(project_ids).to_string())
     );
     let Ok(response) = get_with_retry(
@@ -1099,18 +1195,27 @@ fn modrinth_dependency_refs(version: &serde_json::Value) -> Vec<ApiDependency> {
 }
 
 /// Dependencies declared by a Modrinth version, with their project ids and the
-/// versions they are pinned to.
+/// versions they are pinned to. A required dependency whose project cannot be
+/// looked up is kept by its version alone; see `ApiDependency::is_version_only`.
 async fn fetch_modrinth_version_dependencies(version: &serde_json::Value) -> Vec<ApiDependency> {
     let client = modrinth_client().await;
+    fetch_modrinth_version_dependencies_at(&client, "https://api.modrinth.com", version).await
+}
+
+async fn fetch_modrinth_version_dependencies_at(
+    client: &reqwest::Client,
+    api_base: &str,
+    version: &serde_json::Value,
+) -> Vec<ApiDependency> {
     let mut dependencies = Vec::new();
     for mut dep in modrinth_dependency_refs(version) {
         if dep.modrinth_project_id.is_none() {
             // Version-only references: find the project the version belongs to.
             if let Some(version_id) = dep.modrinth_version_id.as_deref() {
-                dep.modrinth_project_id = modrinth_version_project(&client, version_id).await;
+                dep.modrinth_project_id = modrinth_version_project(client, api_base, version_id).await;
             }
         }
-        if dep.modrinth_project_id.is_some() {
+        if dep.modrinth_project_id.is_some() || (dep.is_version_only() && dep.dependency_type == "required") {
             dependencies.push(dep);
         } else {
             eprintln!("[ModDeps] 无法确定 Modrinth 依赖所属项目: {:?}", dep);
@@ -1118,11 +1223,15 @@ async fn fetch_modrinth_version_dependencies(version: &serde_json::Value) -> Vec
     }
 
     let project_ids: Vec<String> = dependencies.iter().filter_map(|dep| dep.modrinth_project_id.clone()).collect();
-    let slugs = modrinth_project_slugs(&client, &project_ids).await;
+    let slugs = modrinth_project_slugs(client, api_base, &project_ids).await;
     for dep in &mut dependencies {
-        let project_id = dep.modrinth_project_id.clone().unwrap_or_default();
-        dep.slug = slugs.get(&project_id).cloned();
-        dep.mod_id = dep.slug.clone().unwrap_or(project_id);
+        dep.slug = dep.modrinth_project_id.as_ref().and_then(|id| slugs.get(id).cloned());
+        dep.mod_id = dep
+            .slug
+            .clone()
+            .or_else(|| dep.modrinth_project_id.clone())
+            .or_else(|| dep.modrinth_version_id.clone())
+            .unwrap_or_default();
     }
     dependencies
 }
@@ -1173,7 +1282,7 @@ async fn fetch_curseforge_mod_dependencies(file: &serde_json::Value) -> Vec<ApiD
 }
 
 async fn modrinth_with_deps(
-    project: &str,
+    project: Option<&str>,
     pinned_version: Option<&str>,
     identity: Option<(String, String)>,
     query: &str,
@@ -1188,7 +1297,7 @@ async fn modrinth_with_deps(
 async fn search_modrinth_with_deps(query: &str, mc_version: &str, loader: &str) -> Option<ModWithDeps> {
     let (slug, title) = search_modrinth_project(query, mc_version, loader).await?;
     let project = slug.clone();
-    modrinth_with_deps(&project, None, Some((slug, title)), query, mc_version, loader).await
+    modrinth_with_deps(Some(&project), None, Some((slug, title)), query, mc_version, loader).await
 }
 
 async fn curseforge_with_deps(
@@ -1249,6 +1358,9 @@ impl DependencyTarget {
         if let Some(mod_id) = self.curseforge_mod_id {
             keys.push(format!("curseforge:{}", mod_id));
         }
+        if let (true, Some(version_id)) = (keys.is_empty(), &self.modrinth_version_id) {
+            keys.push(format!("modrinth-version:{}", version_id));
+        }
         if keys.is_empty() {
             keys.push(name_key(&self.query));
         }
@@ -1265,8 +1377,28 @@ impl DependencyTarget {
 
     /// Whether the query is only an id, i.e. the project slug is unknown.
     fn query_is_id(&self) -> bool {
-        self.modrinth_project_id.as_deref() == Some(self.query.as_str())
-            || self.curseforge_mod_id.map(|id| id.to_string()).as_deref() == Some(self.query.as_str())
+        let query = Some(self.query.as_str());
+        self.modrinth_project_id.as_deref() == query
+            || self.modrinth_version_id.as_deref() == query
+            || self.curseforge_mod_id.map(|id| id.to_string()).as_deref() == query
+            || self.curseforge_mod_id.map(|id| format!("curseforge_{}", id)).as_deref() == query
+    }
+
+    /// Whether the project (or at least a version of it) is known, so that it can
+    /// be fetched without a name search.
+    fn has_project(&self) -> bool {
+        self.modrinth_project_id.is_some() || self.modrinth_version_id.is_some() || self.curseforge_mod_id.is_some()
+    }
+
+    /// Platforms worth a name search, as (Modrinth, CurseForge). Without a
+    /// reliable name there are none, and one whose file just failed to install is
+    /// not asked again.
+    fn searchable_platforms(&self, failed_sources: &[String]) -> (bool, bool) {
+        if self.has_project() && self.query_is_id() {
+            return (false, false);
+        }
+        let failed = |source: &str| failed_sources.iter().any(|failed| failed == source);
+        (!failed("modrinth"), !failed("curseforge"))
     }
 }
 
@@ -1287,35 +1419,67 @@ fn candidate_keys(result: &ModSearchResult) -> Vec<String> {
     keys
 }
 
-/// Candidates for a target, best first. Dependencies with a known project are
-/// fetched directly from their platform; a name search on both platforms is the
-/// fallback, and for dependencies it only accepts an exact slug match.
-async fn resolve_dependency_candidates(target: &DependencyTarget, mc_version: &str, loader: &str) -> Vec<ModWithDeps> {
-    let direct = if let Some(project_id) = &target.modrinth_project_id {
-        let pinned_version = target.modrinth_version_id.as_deref();
-        modrinth_with_deps(project_id, pinned_version, None, &target.query, mc_version, loader).await
-    } else if let Some(mod_id) = target.curseforge_mod_id {
-        curseforge_with_deps(mod_id, None, &target.query, mc_version, loader).await
-    } else {
-        None
-    };
-    if let Some(candidate) = direct {
-        return vec![candidate];
-    }
-    let has_project = target.modrinth_project_id.is_some() || target.curseforge_mod_id.is_some();
-    if has_project && target.query_is_id() {
-        return Vec::new();
-    }
+/// How to look for candidates of a target.
+#[derive(Debug, Clone, PartialEq)]
+enum CandidateLookup {
+    /// Its known project, fetched from its platform.
+    Direct,
+    /// By name on the platforms other than those whose file failed to install.
+    Search { failed_sources: Vec<String> },
+}
 
+/// Candidates for a target, best first. A name search for a target with a known
+/// project only accepts the same slug.
+async fn lookup_dependency_candidates(
+    target: &DependencyTarget,
+    lookup: CandidateLookup,
+    mc_version: &str,
+    loader: &str,
+) -> Vec<ModWithDeps> {
+    let failed_sources = match lookup {
+        CandidateLookup::Direct => {
+            let direct = if let Some(mod_id) = target.curseforge_mod_id {
+                curseforge_with_deps(mod_id, None, &target.query, mc_version, loader).await
+            } else if target.has_project() {
+                modrinth_with_deps(
+                    target.modrinth_project_id.as_deref(),
+                    target.modrinth_version_id.as_deref(),
+                    None,
+                    &target.query,
+                    mc_version,
+                    loader,
+                )
+                .await
+            } else {
+                None
+            };
+            return direct.into_iter().collect();
+        }
+        CandidateLookup::Search { failed_sources } => failed_sources,
+    };
+
+    let (on_modrinth, on_curseforge) = target.searchable_platforms(&failed_sources);
     let (modrinth, curseforge) = tokio::join!(
-        search_modrinth_with_deps(&target.query, mc_version, loader),
-        search_curseforge_with_deps(&target.query, mc_version, loader)
+        async {
+            match on_modrinth {
+                true => search_modrinth_with_deps(&target.query, mc_version, loader).await,
+                false => None,
+            }
+        },
+        async {
+            match on_curseforge {
+                true => search_curseforge_with_deps(&target.query, mc_version, loader).await,
+                false => None,
+            }
+        }
     );
     let wanted = mod_links::normalize_mod_key(&target.query);
     modrinth
         .into_iter()
         .chain(curseforge)
-        .filter(|candidate| !has_project || mod_links::normalize_mod_key(&candidate.search_result.slug) == wanted)
+        .filter(|candidate| {
+            !target.has_project() || mod_links::normalize_mod_key(&candidate.search_result.slug) == wanted
+        })
         .collect()
 }
 
@@ -1324,23 +1488,26 @@ async fn resolve_dependency_candidates(target: &DependencyTarget, mc_version: &s
 /// * `satisfied` holds the keys of mods that were installed or are confirmed to
 ///   be installed. Dependencies are only followed from such mods, so checking it
 ///   terminates cycles; a candidate whose download failed is not in it, and the
-///   same mod from the other platform is still tried.
+///   same mod from the other platform is still tried. That platform is only
+///   searched when the known project could not be installed.
 /// * A mod that is already installed is not downloaded again, but the
 ///   dependencies of its installed version are completed: an earlier run may
 ///   have failed to download one of them. An installed file Modrinth does not
 ///   know is left alone.
+/// * When a limit leaves required dependencies unchecked, the last result of
+///   `root` says so.
 ///
-/// `resolve` lists the candidates of a target, best first;
+/// `candidates` lists the candidates of a target, best first;
 /// `installed_dependencies` lists what an installed Modrinth version depends on.
 async fn install_dependency_tree<R, RFut, D, DFut>(
     mods_dir: &Path,
     index: &mut InstalledModIndex,
     root: String,
-    resolve: R,
+    candidates: R,
     installed_dependencies: D,
 ) -> Vec<DependencyDownloadResult>
 where
-    R: Fn(DependencyTarget) -> RFut,
+    R: Fn(DependencyTarget, CandidateLookup) -> RFut,
     RFut: std::future::Future<Output = Vec<ModWithDeps>>,
     D: Fn(serde_json::Value) -> DFut,
     DFut: std::future::Future<Output = Vec<ApiDependency>>,
@@ -1350,18 +1517,19 @@ where
 
     let mut results = Vec::new();
     let mut satisfied: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<DependencyTarget> = VecDeque::from([DependencyTarget::root(root)]);
+    let mut queue: VecDeque<DependencyTarget> = VecDeque::from([DependencyTarget::root(root.clone())]);
     let mut processed = 0;
+    let mut unchecked: Vec<String> = Vec::new();
 
     while let Some(target) = queue.pop_front() {
-        if target.depth > MAX_DEPTH {
-            continue;
-        }
-        if processed >= MAX_TARGETS {
-            break;
-        }
         let target_keys = target.keys();
         if target_keys.iter().any(|key| satisfied.contains(key)) {
+            continue;
+        }
+        if target.depth > MAX_DEPTH || processed >= MAX_TARGETS {
+            if index.find_exact(&target.identity()).is_none() && !unchecked.contains(&target.query) {
+                unchecked.push(target.query.clone());
+            }
             continue;
         }
         processed += 1;
@@ -1372,15 +1540,29 @@ where
         let mut handled = false;
         let mut last_error: Option<String> = None;
 
-        if let Some(found) = index.find(&target.identity()) {
+        if let Some(found) = index.find_exact(&target.identity()) {
             results.push(already_installed_result(&target.query, &target.query, &found.reason));
             installed = Some(found);
             handled = true;
-        } else {
-            for candidate in resolve(target.clone()).await {
+        }
+        let mut failed_sources: Vec<String> = Vec::new();
+        for by_name in [false, true] {
+            if handled {
+                break;
+            }
+            let lookup = match by_name {
+                false => CandidateLookup::Direct,
+                true => CandidateLookup::Search { failed_sources: failed_sources.clone() },
+            };
+            for candidate in candidates(target.clone(), lookup).await {
                 let keys = candidate_keys(&candidate.search_result);
                 // The same project reached through another reference or platform.
                 if keys.iter().any(|key| satisfied.contains(key)) {
+                    handled = true;
+                    break;
+                }
+                // Only now is the slug of a dependency referenced by id known.
+                if target.depth > 0 && blocks_auto_install(&candidate.search_result.slug) {
                     handled = true;
                     break;
                 }
@@ -1413,6 +1595,7 @@ where
                     InstallOutcome::Failed(error) => {
                         eprintln!("从 {} 下载 {} 失败: {}", source_name, target.query, error);
                         last_error = Some(error);
+                        failed_sources.push(source_name);
                     }
                 }
             }
@@ -1444,6 +1627,21 @@ where
         }
     }
 
+    if !unchecked.is_empty() {
+        results.push(DependencyDownloadResult {
+            mod_id: root,
+            source: "limit".to_string(),
+            success: false,
+            message: format!(
+                "前置没有检查完：超过 {} 层或 {} 个，还有 {} 个未检查（{}）",
+                MAX_DEPTH,
+                MAX_TARGETS,
+                unchecked.len(),
+                unchecked.join(", ")
+            ),
+            file_path: None,
+        });
+    }
     results
 }
 
@@ -1464,10 +1662,10 @@ pub async fn auto_download_with_dependencies(
         &mods_dir,
         &mut index,
         mod_id,
-        |target| {
+        |target, lookup| {
             let mc_version = mc_version.clone();
             let loader = loader.clone();
-            async move { resolve_dependency_candidates(&target, &mc_version, &loader).await }
+            async move { lookup_dependency_candidates(&target, lookup, &mc_version, &loader).await }
         },
         |version| async move { fetch_modrinth_version_dependencies(&version).await },
     )
@@ -1821,7 +2019,7 @@ pub async fn deep_analyze_with_api(
     for tr in task_results {
         if let Ok((mod_id, _name, deps)) = tr {
             for dep in deps {
-                if dep.dependency_type == "required" && !is_platform_dep(&dep.mod_id) {
+                if dep.dependency_type == "required" && !dep.is_version_only() && !is_platform_dep(&dep.mod_id) {
                     api_required_map
                         .entry(dep.mod_id.clone())
                         .or_default()
@@ -2113,6 +2311,344 @@ mod dependency_install_tests {
         };
         assert!(target.query_is_id());
         assert!(!DependencyTarget::root("sodium".to_string()).query_is_id());
+
+        let platforms = |target: &DependencyTarget, failed: &[&str]| {
+            target.searchable_platforms(&failed.iter().map(|source| source.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(platforms(&target, &[]), (false, false));
+        for dependency in [
+            ApiDependency { mod_id: "curseforge_394468".to_string(), ..curseforge_only(394468) },
+            ApiDependency { mod_id: "versiononly".to_string(), ..version_only("versiononly") },
+        ] {
+            assert_eq!(platforms(&DependencyTarget::required_by(&dependency, 1), &[]), (false, false));
+        }
+
+        // With a slug, the platforms that have not failed yet are searched.
+        let named = DependencyTarget { query: "sodium".to_string(), ..target };
+        assert_eq!(platforms(&named, &[]), (true, true));
+        assert_eq!(platforms(&named, &["modrinth"]), (false, true));
+        assert_eq!(platforms(&named, &["curseforge"]), (true, false));
+        assert_eq!(platforms(&DependencyTarget::root("sodium".to_string()), &[]), (true, true));
+    }
+
+    fn version_only(version_id: &str) -> ApiDependency {
+        ApiDependency {
+            mod_id: version_id.to_string(),
+            slug: None,
+            dependency_type: "required".to_string(),
+            version_range: None,
+            modrinth_project_id: None,
+            modrinth_version_id: Some(version_id.to_string()),
+            curseforge_mod_id: None,
+        }
+    }
+
+    fn curseforge_only(mod_id: i64) -> ApiDependency {
+        ApiDependency { modrinth_version_id: None, curseforge_mod_id: Some(mod_id), ..version_only("") }
+    }
+
+    #[tokio::test]
+    async fn required_versions_without_a_known_project_are_kept() {
+        let server = TestServer::start(vec![
+            ("/v2/version/known", json!({ "id": "known", "project_id": "SODIUM" }).to_string().into_bytes()),
+            ("/v2/projects", json!([{ "id": "SODIUM", "slug": "sodium" }]).to_string().into_bytes()),
+        ]);
+        let version = json!({ "dependencies": [
+            { "project_id": null, "version_id": "known", "dependency_type": "required" },
+            { "project_id": null, "version_id": "gone", "dependency_type": "required" },
+            { "project_id": null, "version_id": "gone-too", "dependency_type": "optional" },
+            { "project_id": null, "version_id": null, "dependency_type": "required" },
+        ] });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dependencies = fetch_modrinth_version_dependencies_at(&client, &server.base, &version).await;
+        let kept: Vec<(&str, Option<&str>, Option<&str>)> = dependencies
+            .iter()
+            .map(|dep| (dep.mod_id.as_str(), dep.modrinth_project_id.as_deref(), dep.modrinth_version_id.as_deref()))
+            .collect();
+        assert_eq!(kept, vec![("sodium", Some("SODIUM"), Some("known")), ("gone", None, Some("gone"))]);
+        assert!(dependencies[1].is_version_only() && !dependencies[0].is_version_only());
+
+        let target = DependencyTarget::required_by(&dependencies[1], 1);
+        assert_eq!(target.keys(), vec!["modrinth-version:gone".to_string()]);
+        assert!(target.has_project());
+    }
+
+    /// Runs the tree for `root`, which is installed as `root.jar` and requires
+    /// `dependency`; `found` are the candidates for that dependency.
+    async fn install_dependency_of_root(
+        mods_dir: &Path,
+        dependency: ApiDependency,
+        found: Vec<ModWithDeps>,
+    ) -> (Vec<(String, bool, String)>, Vec<(String, CandidateLookup)>) {
+        std::fs::write(mods_dir.join("root.jar"), mod_jar("root")).unwrap();
+        let mut index = identified_index(mods_dir, &[("root", &[])]);
+        let lookups = std::cell::RefCell::new(Vec::new());
+        let results = install_dependency_tree(
+            mods_dir,
+            &mut index,
+            "root".to_string(),
+            |target, lookup| {
+                lookups.borrow_mut().push((target.query.clone(), lookup.clone()));
+                std::future::ready(if lookup == CandidateLookup::Direct { found.clone() } else { Vec::new() })
+            },
+            |_| std::future::ready(vec![dependency.clone()]),
+        )
+        .await;
+        let rows = results
+            .into_iter()
+            .map(|result| (result.mod_id, result.success, result.source))
+            .collect();
+        (rows, lookups.into_inner())
+    }
+
+    #[tokio::test]
+    async fn version_only_dependencies_are_installed_or_reported() {
+        let server = TestServer::start(vec![("/sodium.jar", mod_jar("sodium")), ("/arch.jar", mod_jar("architectury"))]);
+        let candidate = |slug: &str, path: &str| ModWithDeps {
+            search_result: search_result(slug, format!("{}{}", server.base, path), &format!("{}.jar", slug)),
+            dependencies: Vec::new(),
+        };
+
+        // Resolved by its version after all.
+        let mods_dir = temp_mods_dir("version-only");
+        let found = vec![candidate("sodium", "/sodium.jar")];
+        let (rows, lookups) = install_dependency_of_root(&mods_dir, version_only("v1"), found).await;
+        assert_eq!(rows, vec![row("root", true, "local"), row("v1", true, "modrinth")]);
+        assert_eq!(jar_names(&mods_dir), vec!["root.jar", "sodium.jar"]);
+        assert_eq!(lookups, vec![("v1".to_string(), CandidateLookup::Direct)]);
+
+        // Still unknown: a failed row instead of nothing.
+        let unknown_dir = temp_mods_dir("version-unknown");
+        let (rows, _) = install_dependency_of_root(&unknown_dir, version_only("v1"), Vec::new()).await;
+        assert_eq!(rows, vec![row("root", true, "local"), row("v1", false, "not_found")]);
+
+        // It turns out to be a mod that is never installed automatically.
+        let blocked_dir = temp_mods_dir("version-blocked");
+        let found = vec![candidate("architectury", "/arch.jar")];
+        let (rows, _) = install_dependency_of_root(&blocked_dir, version_only("v1"), found).await;
+        assert_eq!(rows, vec![row("root", true, "local")]);
+        assert_eq!(jar_names(&blocked_dir), vec!["root.jar"]);
+
+        for dir in [mods_dir, unknown_dir, blocked_dir] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn other_platform_is_searched_only_after_a_failed_install() {
+        let server = TestServer::start(vec![
+            ("/bad.jar", ERROR_PAGE.to_vec()),
+            ("/good.jar", mod_jar("sodium")),
+            ("/mr.jar", mod_jar("sodium")),
+        ]);
+        let modrinth = |path: &str| ModWithDeps {
+            search_result: search_result("sodium", format!("{}{}", server.base, path), "sodium-mr.jar"),
+            dependencies: Vec::new(),
+        };
+        let curseforge = {
+            let mut found = search_result("sodium", format!("{}/good.jar", server.base), "sodium-cf.jar");
+            found.source = "curseforge".to_string();
+            found.project_id = Some("394468".to_string());
+            ModWithDeps { search_result: found, dependencies: Vec::new() }
+        };
+        let install = |mods_dir: PathBuf, direct: Vec<ModWithDeps>, searched: Vec<ModWithDeps>| async move {
+            std::fs::write(mods_dir.join("root.jar"), mod_jar("root")).unwrap();
+            let mut index = identified_index(&mods_dir, &[("root", &[])]);
+            let lookups = std::cell::RefCell::new(Vec::new());
+            let results = install_dependency_tree(
+                &mods_dir,
+                &mut index,
+                "root".to_string(),
+                |_, lookup| {
+                    lookups.borrow_mut().push(lookup.clone());
+                    std::future::ready(match lookup {
+                        CandidateLookup::Direct => direct.clone(),
+                        CandidateLookup::Search { .. } => searched.clone(),
+                    })
+                },
+                |_| std::future::ready(vec![required("sodium")]),
+            )
+            .await;
+            let last = results.into_iter().last().unwrap();
+            ((last.success, last.source), lookups.into_inner())
+        };
+
+        // The direct install works: nothing is searched.
+        let dir = temp_mods_dir("direct");
+        let (result, lookups) = install(dir.clone(), vec![modrinth("/mr.jar")], vec![curseforge.clone()]).await;
+        assert_eq!(result, (true, "modrinth".to_string()));
+        assert_eq!(lookups, vec![CandidateLookup::Direct]);
+        assert_eq!(jar_names(&dir), vec!["root.jar", "sodium-mr.jar"]);
+
+        // The direct download is an error page: the other platform is searched.
+        let fallback_dir = temp_mods_dir("direct-failed");
+        let (result, lookups) = install(fallback_dir.clone(), vec![modrinth("/bad.jar")], vec![curseforge]).await;
+        assert_eq!(result, (true, "curseforge".to_string()));
+        assert_eq!(
+            lookups,
+            vec![
+                CandidateLookup::Direct,
+                CandidateLookup::Search { failed_sources: vec!["modrinth".to_string()] },
+            ]
+        );
+        assert_eq!(jar_names(&fallback_dir), vec!["root.jar", "sodium-cf.jar"]);
+
+        for dir in [dir, fallback_dir] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn similar_names_do_not_count_as_installed() {
+        // `example_lib` is installed; the new mod needs `examplelib`.
+        let server = TestServer::start(vec![("/examplelib.jar", mod_jar("examplelib"))]);
+        let mods_dir = temp_mods_dir("similar");
+        std::fs::write(mods_dir.join("example_lib.jar"), mod_jar("example_lib")).unwrap();
+        let mut index = identified_index(&mods_dir, &[]);
+        let results = install_tree(&mods_dir, &mut index, "examplelib", &server.base, &[]).await;
+        assert_eq!(results, vec![row("examplelib", true, "modrinth")]);
+        assert_eq!(jar_names(&mods_dir), vec!["example_lib.jar", "examplelib.jar"]);
+
+        // The same for the checks of a single missing mod.
+        let instance = temp_mods_dir("similar-instance");
+        std::fs::create_dir_all(instance.join("mods")).unwrap();
+        std::fs::write(
+            instance.join("mods").join("example_lib.jar"),
+            jar_bytes(r#"{"schemaVersion":1,"id":"example_lib","version":"1","provides":["example_alias"]}"#),
+        )
+        .unwrap();
+        // No metadata: the file name says nothing.
+        std::fs::write(instance.join("mods").join("sodium.jar"), jar_entry_bytes("a.txt", "a")).unwrap();
+        let check = |mod_id: &str| {
+            check_mod_installed(instance.to_string_lossy().to_string(), mod_id.to_string()).unwrap()
+        };
+        assert!(check("example_lib") && check("Example_Lib") && check("example_alias"));
+        assert!(!check("examplelib") && !check("example-alias") && !check("sodium"));
+        let _ = std::fs::remove_dir_all(&instance);
+        let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    #[tokio::test]
+    async fn downloaded_jars_are_judged_by_their_exact_ids() {
+        let server = TestServer::start(vec![
+            ("/other.jar", mod_jar("examplelib")),
+            ("/same.jar", jar_bytes(r#"{"schemaVersion":1,"id":"renamed","version":"2","provides":["example_lib"]}"#)),
+        ]);
+        let mods_dir = temp_mods_dir("exact-ids");
+        std::fs::write(mods_dir.join("installed.jar"), mod_jar("example_lib")).unwrap();
+        let mut index = InstalledModIndex::scan(&mods_dir);
+
+        // Declares an installed id through `provides`, under another slug.
+        let same = search_result("some-slug", format!("{}/same.jar", server.base), "same.jar");
+        assert!(matches!(
+            install_mod_candidate(&mods_dir, &mut index, &same).await,
+            InstallOutcome::AlreadyInstalled(_)
+        ));
+        // Declares a similar id only: another mod.
+        let other = search_result("example-lib", format!("{}/other.jar", server.base), "other.jar");
+        assert_installed(&install_mod_candidate(&mods_dir, &mut index, &other).await);
+        assert_eq!(jar_names(&mods_dir), vec!["installed.jar", "other.jar"]);
+        let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    #[tokio::test]
+    async fn already_installed_missing_mod_is_found_offline() {
+        let instance = temp_mods_dir("offline-instance");
+        std::fs::create_dir_all(instance.join("mods")).unwrap();
+        std::fs::write(
+            instance.join("mods").join("qfapi.jar"),
+            jar_entry_bytes(
+                "quilt.mod.json",
+                r#"{"schema_version":1,"quilt_loader":{"id":"quilted_fabric_api","provides":[{"id":"fabric-api"}]}}"#,
+            ),
+        )
+        .unwrap();
+        let result = auto_download_missing_dependency(
+            instance.to_string_lossy().to_string(),
+            "fabric-api".to_string(),
+            "1.21.1".to_string(),
+            "quilt".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.source, "local");
+        let _ = std::fs::remove_dir_all(&instance);
+    }
+
+    /// A chain `m0 -> m1 -> ...` (`width` 1) or a root with many dependencies.
+    async fn install_wide_tree(mods_dir: &Path, requires: &[(String, Vec<String>)]) -> Vec<DependencyDownloadResult> {
+        let names: Vec<String> = requires
+            .iter()
+            .flat_map(|(name, needs)| std::iter::once(name.clone()).chain(needs.iter().cloned()))
+            .collect();
+        let paths: Vec<String> = names.iter().map(|name| format!("/{}.jar", name)).collect();
+        let server = TestServer::start(
+            names.iter().zip(&paths).map(|(name, path)| (path.as_str(), mod_jar(name))).collect(),
+        );
+        let mut index = identified_index(mods_dir, &[]);
+        install_dependency_tree(
+            mods_dir,
+            &mut index,
+            names[0].clone(),
+            |target, _| {
+                let slug = target.query;
+                let dependencies = requires
+                    .iter()
+                    .find(|(name, _)| *name == slug)
+                    .map(|(_, needs)| needs.iter().map(|need| required(need)).collect())
+                    .unwrap_or_default();
+                std::future::ready(vec![ModWithDeps {
+                    search_result: search_result(&slug, format!("{}/{}.jar", server.base, slug), &format!("{}.jar", slug)),
+                    dependencies,
+                }])
+            },
+            |_| std::future::ready(Vec::new()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn dependencies_beyond_a_limit_are_reported_as_unchecked() {
+        let chain = |length: usize| -> Vec<(String, Vec<String>)> {
+            (0..length).map(|index| (format!("m{}", index), vec![format!("m{}", index + 1)])).collect()
+        };
+        // Depth 5 is still installed.
+        let dir = temp_mods_dir("depth-ok");
+        let results = install_wide_tree(&dir, &chain(5)).await;
+        assert_eq!(results.len(), 6);
+        assert!(results.iter().all(|result| result.success));
+
+        // Depth 6 is not looked at, and the result says so.
+        let deep_dir = temp_mods_dir("depth-limit");
+        let results = install_wide_tree(&deep_dir, &chain(6)).await;
+        assert_eq!(jar_names(&deep_dir).len(), 6);
+        let last = results.last().unwrap();
+        assert_eq!((last.mod_id.as_str(), last.success, last.source.as_str()), ("m0", false, "limit"));
+        assert!(last.message.contains("未检查") && last.message.contains("m6"), "{}", last.message);
+
+        // Unless it is installed anyway.
+        let known_dir = temp_mods_dir("depth-known");
+        std::fs::write(known_dir.join("m6.jar"), mod_jar("m6")).unwrap();
+        let results = install_wide_tree(&known_dir, &chain(6)).await;
+        assert!(results.iter().all(|result| result.success));
+
+        // The root and 31 dependencies reach the limit of 32.
+        let star = |count: usize| vec![("root".to_string(), (0..count).map(|index| format!("d{}", index)).collect())];
+        let full_dir = temp_mods_dir("count-ok");
+        let results = install_wide_tree(&full_dir, &star(31)).await;
+        assert!(results.len() == 32 && results.iter().all(|result| result.success));
+        let star_dir = temp_mods_dir("count-limit");
+        let results = install_wide_tree(&star_dir, &star(33)).await;
+        assert_eq!(jar_names(&star_dir).len(), 32);
+        let failed: Vec<&DependencyDownloadResult> = results.iter().filter(|result| !result.success).collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].mod_id, "root");
+        assert!(failed[0].message.contains("d31, d32"), "{}", failed[0].message);
+
+        for dir in [dir, deep_dir, known_dir, full_dir, star_dir] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -2177,7 +2713,7 @@ mod dependency_install_tests {
             },
             1,
         );
-        assert!(index.find(&fabric_api.identity()).is_some());
+        assert!(index.find_exact(&fabric_api.identity()).is_some());
 
         let candidate = search_result("fabric-api", format!("{}/fabric-api.jar", server.base), "fabric-api-0.116.7+1.21.1.jar");
         assert!(matches!(
@@ -2198,7 +2734,7 @@ mod dependency_install_tests {
         // Without QFAPI, fabric-api is installed like any other dependency.
         let fabric_dir = temp_mods_dir("fabric-api");
         let mut fabric_index = InstalledModIndex::scan(&fabric_dir);
-        assert!(fabric_index.find(&fabric_api.identity()).is_none());
+        assert!(fabric_index.find_exact(&fabric_api.identity()).is_none());
         assert!(matches!(
             install_mod_candidate(&fabric_dir, &mut fabric_index, &candidate).await,
             InstallOutcome::Installed { .. }
@@ -2274,7 +2810,7 @@ mod dependency_install_tests {
             _ => panic!("an HTML page was accepted"),
         }
         assert!(jar_names(&mods_dir).is_empty());
-        assert!(index.find(&candidate_identity(&page)).is_none());
+        assert!(index.find_exact(&candidate_identity(&page)).is_none());
 
         // A valid jar is fine even when no mod id can be read from it.
         let library = search_result("library", format!("{}/no-metadata.jar", server.base), "library.jar");
@@ -2316,26 +2852,109 @@ mod dependency_install_tests {
     async fn existing_files_are_never_overwritten() {
         let server = TestServer::start(vec![("/new.jar", mod_jar("sodium"))]);
         let mods_dir = temp_mods_dir("overwrite");
-        let mut index = InstalledModIndex::scan(&mods_dir);
-        // Appears after the index was loaded: another mod under the same name.
-        let existing = mod_jar("lithium");
-        std::fs::write(mods_dir.join("mod.jar"), &existing).unwrap();
-
         let sodium = search_result("sodium", format!("{}/new.jar", server.base), "mod.jar");
+        let is_conflict = |outcome: &InstallOutcome| match outcome {
+            InstallOutcome::Failed(error) => error.contains("同名文件已存在但不是这个模组: mod.jar"),
+            _ => false,
+        };
+
+        // Another mod under the same name, before and after the scan.
+        let existing = mod_jar("lithium");
+        let mut early = InstalledModIndex::scan(&mods_dir);
+        std::fs::write(mods_dir.join("mod.jar"), &existing).unwrap();
+        let mut late = InstalledModIndex::scan(&mods_dir);
+        assert!(is_conflict(&install_mod_candidate(&mods_dir, &mut early, &sodium).await));
+        assert!(is_conflict(&install_mod_candidate(&mods_dir, &mut late, &sodium).await));
+        assert_eq!(std::fs::read(mods_dir.join("mod.jar")).unwrap(), existing);
+        // Nothing else is left behind, under any name.
+        assert_eq!(std::fs::read_dir(&mods_dir).unwrap().count(), 1);
+
+        // The same mod under that name is installed, whatever its version.
+        std::fs::write(
+            mods_dir.join("mod.jar"),
+            jar_bytes(r#"{"schemaVersion":1,"id":"sodium","version":"0.1"}"#),
+        )
+        .unwrap();
         assert!(matches!(
-            install_mod_candidate(&mods_dir, &mut index, &sodium).await,
+            install_mod_candidate(&mods_dir, &mut InstalledModIndex::default(), &sodium).await,
             InstallOutcome::AlreadyInstalled(_)
         ));
-        assert_eq!(std::fs::read(mods_dir.join("mod.jar")).unwrap(), existing);
-        assert_eq!(jar_names(&mods_dir), vec!["mod.jar"]);
-
-        let target = mods_dir.join("mod.jar");
-        let other = mods_dir.join("other.rtl-part");
-        std::fs::write(&other, b"new").unwrap();
-        let error = publish_without_overwrite(&other, &target).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&target).unwrap(), existing);
         let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    #[tokio::test]
+    async fn error_page_under_the_jar_name_is_not_an_installed_mod() {
+        // An HTML page saved as sodium.jar, e.g. by an older launcher version.
+        let server = TestServer::start(vec![("/sodium.jar", mod_jar("sodium"))]);
+        let mods_dir = temp_mods_dir("html-jar");
+        std::fs::write(mods_dir.join("sodium.jar"), ERROR_PAGE).unwrap();
+        let mut index = identified_index(&mods_dir, &[]);
+        let results = install_tree(&mods_dir, &mut index, "sodium", &server.base, &[]).await;
+        assert_eq!(results, vec![row("sodium", false, "not_found")]);
+        assert_eq!(std::fs::read(mods_dir.join("sodium.jar")).unwrap(), ERROR_PAGE);
+        assert_eq!(jar_names(&mods_dir), vec!["sodium.jar"]);
+        let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    fn denied(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+
+    #[test]
+    fn publishing_never_replaces_or_truncates_a_file() {
+        let dir = temp_mods_dir("publish");
+        // Every step on its own and the steps a file system without hard links,
+        // or without atomic renames either, is left with.
+        let move_sets: [&[MoveFile]; 6] = [
+            &MOVES_WITHOUT_OVERWRITE,
+            &[hard_link_file],
+            &[rename_exclusive],
+            &[rename_if_absent],
+            &[unsupported, rename_exclusive, rename_if_absent],
+            &[unsupported, unsupported, rename_if_absent],
+        ];
+        for (number, moves) in move_sets.iter().enumerate() {
+            let target = dir.join(format!("mod-{}.jar", number));
+            let temp = TempDownload::new(&dir, "mod.jar");
+            std::fs::write(&temp.path, b"complete").unwrap();
+            publish_without_overwrite(&temp.path, &target, moves).unwrap();
+            drop(temp);
+            assert_eq!(std::fs::read(&target).unwrap(), b"complete", "set {}", number);
+
+            let temp = TempDownload::new(&dir, "mod.jar");
+            std::fs::write(&temp.path, b"newer").unwrap();
+            let error = publish_without_overwrite(&temp.path, &target, moves).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "set {}", number);
+            drop(temp);
+            assert_eq!(std::fs::read(&target).unwrap(), b"complete", "set {}", number);
+            std::fs::remove_file(&target).unwrap();
+            // No download is left over either way.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "set {}", number);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_publication_leaves_nothing_at_the_target() {
+        let dir = temp_mods_dir("publish-failed");
+        let target = dir.join("mod.jar");
+        let temp = TempDownload::new(&dir, "mod.jar");
+        std::fs::write(&temp.path, b"complete").unwrap();
+        // When nothing works the file system's own error is returned and the
+        // target never exists, not even in part.
+        let error = publish_without_overwrite(&temp.path, &target, &[unsupported, unsupported, denied]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!target.exists());
+        drop(temp);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // A download that vanished is an error as well.
+        assert!(publish_without_overwrite(&dir.join("gone"), &target, &MOVES_WITHOUT_OVERWRITE).is_err());
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2387,7 +3006,7 @@ mod dependency_install_tests {
             mods_dir,
             index,
             root.to_string(),
-            |target| {
+            |target, _| {
                 let slug = target.query.clone();
                 let dependencies = requires
                     .iter()
@@ -2499,7 +3118,9 @@ mod dependency_install_tests {
                 &mods_dir,
                 &mut index,
                 "sodium".to_string(),
-                |_| std::future::ready(found.clone()),
+                |_, lookup| {
+                    std::future::ready(if lookup == CandidateLookup::Direct { Vec::new() } else { found.clone() })
+                },
                 |_| std::future::ready(Vec::new()),
             )
             .await
