@@ -678,6 +678,17 @@
     "downloadPathNotReady": "Download path not ready, please try again later",
     "downloadFailed": "Download failed: {error}",
     "failedToGetJavaVersions": "Failed to get Java versions: {error}",
+    "dependencyNotice": {
+      "title": "Not all dependencies of {file} were handled",
+      "hintTitle": "Some dependencies of {file} were not downloaded",
+      "noCompatibleFile": "No file for this version and loader, possibly not needed: {names}",
+      "lookupFailed": "Lookup failed, not downloaded: {names}",
+      "limitReached": "Too many dependencies, not checked: {names}",
+      "fileNameConflict": "A file with this name is already in the download folder, not downloaded: {names}",
+      "startFailed": "Could not start the download: {names}",
+      "selectedFileNotFound": "The selected file was not found on {platform}, so its dependencies were not checked",
+      "commandFailed": "Dependency lookup failed, no dependencies were downloaded: {error}"
+    },
     "today": "Today",
     "daysAgo": "{count} days ago",
     "weeksAgo": "{count} weeks ago",

@@ -678,6 +678,17 @@
     "downloadPathNotReady": "下载路径尚未就绪，请稍后重试",
     "downloadFailed": "下载失败：{error}",
     "failedToGetJavaVersions": "获取 Java 版本失败：{error}",
+    "dependencyNotice": {
+      "title": "{file} 的前置模组没有全部处理",
+      "hintTitle": "{file} 有前置模组没有下载",
+      "noCompatibleFile": "没有适合此版本和加载器的文件，可能用不到：{names}",
+      "lookupFailed": "查询失败，没有下载：{names}",
+      "limitReached": "前置太多，没有检查：{names}",
+      "fileNameConflict": "下载目录里已有同名文件，没有下载：{names}",
+      "startFailed": "无法开始下载：{names}",
+      "selectedFileNotFound": "在 {platform} 上找不到所选文件，没有检查它的前置",
+      "commandFailed": "前置查询失败，没有下载任何前置：{error}"
+    },
     "today": "今天",
     "daysAgo": "{count} 天前",
     "weeksAgo": "{count} 周前",

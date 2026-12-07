@@ -4,8 +4,11 @@ import { useState, useEffect, useMemo, useCallback } from "react";
 import { ArrowLeft, ChevronDown, Shield, FlaskConical, Loader2, Download, CheckCircle2, XCircle, Package, ExternalLink, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { invoke } from "@tauri-apps/api/core";
 import { useDownloadManager } from "@/components/download/download-provider";
+import { downloadRequiredDependencies, type DependencyNotice, type ModDependencyResolution } from "@/components/download/dependency-notice";
+import { useI18n } from "@/components/i18n/use-i18n";
 import { useSettings } from "@/components/settings/settings-provider";
 import { useInstancePath } from "@/hooks/use-instance-path";
 import { dependencyInstanceArgs } from "@/components/launch/mod-dependency-target";
@@ -66,13 +69,6 @@ interface ParsedFile {
   loaderLabel: string;
   versionLabel: string;
   serverLabel: string;
-}
-
-interface ResolvedModDependency {
-  projectId: string;
-  projectSlug: string;
-  projectName: string;
-  downloadUrl: string;
 }
 
 function decodeUriSafe(s: string): string {
@@ -379,6 +375,8 @@ export default function ModDetailContent({ modId }: { modId: string }) {
   const [downloadingUrlToTaskId, setDownloadingUrlToTaskId] = useState<Map<string, number>>(new Map());
   const [filesError, setFilesError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<string | null>(null);
+  const [dependencyNotice, setDependencyNotice] = useState<(DependencyNotice & { file: string }) | null>(null);
+  const { t } = useI18n();
   const { startModDownload, startResourceDownload, tasks } = useDownloadManager();
   const { settings } = useSettings();
   const { favorites, toggleFavorite } = useModFavorites();
@@ -813,6 +811,7 @@ export default function ModDetailContent({ modId }: { modId: string }) {
     const status = getDownloadStatus(file.url);
     if (status === "downloading") return;
     if (status === "success") return;
+    setDependencyNotice(null);
 
     const modName = liveInfo?.title || liveInfo?.slug || modId;
     const modSlug = liveInfo?.slug || modId;
@@ -899,37 +898,29 @@ export default function ModDetailContent({ modId }: { modId: string }) {
 
       if (!dependencyCommand) return;
 
-      void invoke<ResolvedModDependency[]>(dependencyCommand, {
-        projectSlug: modSlug,
-        mcVersion,
-        modLoader,
-        downloadUrl: file.url,
-        // Dependencies already in the selected instance are skipped as well.
-        ...dependencyInstanceArgs(selectedInstance, instanceDir),
-      })
-        .then(async (dependencies) => {
-          await Promise.all(
-            dependencies.map(async (dependency) => {
-              try {
-                await startResourceDownload(
-                  "mod",
-                  dependency.projectSlug || dependency.projectId,
-                  `${dependency.projectName} (dependency)`,
-                  mcVersion,
-                  modLoader,
-                  dependency.downloadUrl,
-                );
-              } catch (error) {
-                console.error(`Failed to download dependency ${dependency.projectName}:`, error);
-              }
-            }),
-          );
-        })
-        .catch((error) => {
-          // The selected mod download is already running; dependency lookup
-          // failure should not turn it into a failed task.
-          console.warn("Failed to resolve required mod dependencies:", error);
-        });
+      // The selected mod download is already running; whatever happens to its
+      // dependencies only leads to a notice.
+      const notice = await downloadRequiredDependencies(
+        () => invoke<ModDependencyResolution>(dependencyCommand, {
+          projectSlug: modSlug,
+          mcVersion,
+          modLoader,
+          downloadUrl: file.url,
+          // Dependencies already in the selected instance are skipped as well.
+          ...dependencyInstanceArgs(selectedInstance, instanceDir),
+        }),
+        (dependency) => startResourceDownload(
+          "mod",
+          dependency.projectSlug || dependency.projectId,
+          `${dependency.projectName} (dependency)`,
+          mcVersion,
+          modLoader,
+          dependency.downloadUrl,
+        ),
+      );
+      if (notice) {
+        setDependencyNotice({ ...notice, file: `${modName} ${file.versionLabel}` });
+      }
     }
   };
 
@@ -967,6 +958,17 @@ export default function ModDetailContent({ modId }: { modId: string }) {
         <ArrowLeft className="mr-2 size-4" />
         Back to Search
       </Button>
+
+      {dependencyNotice && (
+        <Alert variant={dependencyNotice.hintOnly ? "default" : "destructive"} className="mb-4 shrink-0">
+          <AlertTitle>
+            {t(dependencyNotice.hintOnly ? "download.dependencyNotice.hintTitle" : "download.dependencyNotice.title", { file: dependencyNotice.file })}
+          </AlertTitle>
+          {dependencyNotice.lines.map((line) => (
+            <AlertDescription key={line.key} className="break-words">{t(line.key, line.values)}</AlertDescription>
+          ))}
+        </Alert>
+      )}
 
       <div className="flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto">
         <div className="rounded-xl border border-border bg-card p-5">
