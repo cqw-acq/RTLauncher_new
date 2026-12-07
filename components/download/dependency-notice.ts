@@ -39,6 +39,42 @@ export interface DependencyNotice {
   lines: DependencyNoticeLine[];
 }
 
+/** The notice of one downloaded file. */
+export interface FileDependencyNotice extends DependencyNotice {
+  /** The file, as named in the notice's title. */
+  file: string;
+}
+
+/** `notices` with the one for `file` replaced by `notice`, or removed when it is `null`. */
+export function withFileNotice(
+  notices: FileDependencyNotice[],
+  file: string,
+  notice: DependencyNotice | null,
+): FileDependencyNotice[] {
+  const others = notices.filter((entry) => entry.file !== file);
+  return notice ? [...others, { ...notice, file }] : others;
+}
+
+/**
+ * Numbers the download attempts of each file. Dependencies resolve after the
+ * download has started, so attempts can finish out of order; only the latest
+ * attempt of a file may report.
+ */
+export function createAttemptTracker() {
+  let next = 0;
+  const latest = new Map<string, number>();
+  return {
+    start(file: string): number {
+      next += 1;
+      latest.set(file, next);
+      return next;
+    },
+    isLatest(file: string, attempt: number): boolean {
+      return latest.get(file) === attempt;
+    },
+  };
+}
+
 const MAX_LISTED_NAMES = 5;
 
 function listNames(names: string[]): string {

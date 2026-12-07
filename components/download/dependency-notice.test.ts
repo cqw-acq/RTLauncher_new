@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   buildDependencyNotice,
+  createAttemptTracker,
   downloadRequiredDependencies,
+  withFileNotice,
+  type DependencyNotice,
   type ModDependencyResolution,
   type ResolvedModDependency,
   type UnresolvedDependencyReason,
@@ -106,5 +109,41 @@ describe("downloadRequiredDependencies", () => {
       async () => 1,
     );
     expect(notice).toBeNull();
+  });
+});
+
+describe("notices of several downloads", () => {
+  const failed: DependencyNotice = {
+    hintOnly: false,
+    lines: [{ key: "download.dependencyNotice.lookupFailed", values: { names: "a" } }],
+  };
+  const hint: DependencyNotice = {
+    hintOnly: true,
+    lines: [{ key: "download.dependencyNotice.noCompatibleFile", values: { names: "b" } }],
+  };
+
+  it("keeps the notice of every file", () => {
+    // B reports a failure first; A's hint arrives later and must not replace it.
+    let notices = withFileNotice([], "B 1.0", failed);
+    notices = withFileNotice(notices, "A 1.0", hint);
+    expect(notices.map((notice) => [notice.file, notice.hintOnly])).toEqual([
+      ["B 1.0", false],
+      ["A 1.0", true],
+    ]);
+    // A new attempt of B clears only B's notice.
+    notices = withFileNotice(notices, "B 1.0", null);
+    expect(notices.map((notice) => notice.file)).toEqual(["A 1.0"]);
+  });
+
+  it("lets only the latest attempt of a file report", () => {
+    const attempts = createAttemptTracker();
+    const firstA = attempts.start("A");
+    const firstB = attempts.start("B");
+    expect(attempts.isLatest("A", firstA)).toBe(true);
+    expect(attempts.isLatest("B", firstB)).toBe(true);
+    const secondA = attempts.start("A");
+    expect(attempts.isLatest("A", firstA)).toBe(false);
+    expect(attempts.isLatest("A", secondA)).toBe(true);
+    expect(attempts.isLatest("B", firstB)).toBe(true);
   });
 });

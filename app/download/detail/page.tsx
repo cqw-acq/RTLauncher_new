@@ -21,7 +21,8 @@ function ModDetailInner() {
       </div>
     );
   }
-  return <ModDetailContent modId={modId} />;
+  // A new project starts with fresh state: no notice of the previous one.
+  return <ModDetailContent key={modId} modId={modId} />;
 }
 
 export default function ModDetailPage() {

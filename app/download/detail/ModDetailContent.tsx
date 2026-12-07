@@ -7,7 +7,13 @@ import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { invoke } from "@tauri-apps/api/core";
 import { useDownloadManager } from "@/components/download/download-provider";
-import { downloadRequiredDependencies, type DependencyNotice, type ModDependencyResolution } from "@/components/download/dependency-notice";
+import {
+  createAttemptTracker,
+  downloadRequiredDependencies,
+  withFileNotice,
+  type FileDependencyNotice,
+  type ModDependencyResolution,
+} from "@/components/download/dependency-notice";
 import { useI18n } from "@/components/i18n/use-i18n";
 import { useSettings } from "@/components/settings/settings-provider";
 import { useInstancePath } from "@/hooks/use-instance-path";
@@ -375,7 +381,9 @@ export default function ModDetailContent({ modId }: { modId: string }) {
   const [downloadingUrlToTaskId, setDownloadingUrlToTaskId] = useState<Map<string, number>>(new Map());
   const [filesError, setFilesError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<string | null>(null);
-  const [dependencyNotice, setDependencyNotice] = useState<(DependencyNotice & { file: string }) | null>(null);
+  // One notice per downloaded file, each from that file's latest attempt.
+  const [dependencyNotices, setDependencyNotices] = useState<FileDependencyNotice[]>([]);
+  const [noticeAttempts] = useState(createAttemptTracker);
   const { t } = useI18n();
   const { startModDownload, startResourceDownload, tasks } = useDownloadManager();
   const { settings } = useSettings();
@@ -811,10 +819,12 @@ export default function ModDetailContent({ modId }: { modId: string }) {
     const status = getDownloadStatus(file.url);
     if (status === "downloading") return;
     if (status === "success") return;
-    setDependencyNotice(null);
 
     const modName = liveInfo?.title || liveInfo?.slug || modId;
     const modSlug = liveInfo?.slug || modId;
+    const noticeFile = `${modName} ${file.versionLabel}`;
+    const noticeAttempt = noticeAttempts.start(noticeFile);
+    setDependencyNotices((notices) => withFileNotice(notices, noticeFile, null));
 
     // Infer mod loader from file information (unified parsing by tags, not file extension)
     // Priority: 1. UI subtitle loaderLabel (e.g., "Ornithe", "NeoForge")
@@ -918,8 +928,8 @@ export default function ModDetailContent({ modId }: { modId: string }) {
           dependency.downloadUrl,
         ),
       );
-      if (notice) {
-        setDependencyNotice({ ...notice, file: `${modName} ${file.versionLabel}` });
+      if (noticeAttempts.isLatest(noticeFile, noticeAttempt)) {
+        setDependencyNotices((notices) => withFileNotice(notices, noticeFile, notice));
       }
     }
   };
@@ -959,16 +969,16 @@ export default function ModDetailContent({ modId }: { modId: string }) {
         Back to Search
       </Button>
 
-      {dependencyNotice && (
-        <Alert variant={dependencyNotice.hintOnly ? "default" : "destructive"} className="mb-4 shrink-0">
+      {dependencyNotices.map((notice) => (
+        <Alert key={notice.file} variant={notice.hintOnly ? "default" : "destructive"} className="mb-4 shrink-0">
           <AlertTitle>
-            {t(dependencyNotice.hintOnly ? "download.dependencyNotice.hintTitle" : "download.dependencyNotice.title", { file: dependencyNotice.file })}
+            {t(notice.hintOnly ? "download.dependencyNotice.hintTitle" : "download.dependencyNotice.title", { file: notice.file })}
           </AlertTitle>
-          {dependencyNotice.lines.map((line) => (
+          {notice.lines.map((line) => (
             <AlertDescription key={line.key} className="break-words">{t(line.key, line.values)}</AlertDescription>
           ))}
         </Alert>
-      )}
+      ))}
 
       <div className="flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto">
         <div className="rounded-xl border border-border bg-card p-5">
