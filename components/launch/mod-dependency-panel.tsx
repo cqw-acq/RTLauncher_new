@@ -35,6 +35,8 @@ interface ModDependencyAnalysis {
   missing_dependencies: ModDependencyIssue[];
   version_mismatches: ModDependencyIssue[];
   incompatible_mods: ModDependencyIssue[];
+  /** Deep analysis only: required Modrinth versions whose project is unknown; `mod_id` is the version id. */
+  unchecked_dependencies?: ModDependencyIssue[];
   all_resolved: boolean;
 }
 
@@ -160,7 +162,8 @@ function InstanceDependencyPanel({
   const totalIssues =
     (analysis?.missing_dependencies.length || 0) +
     (analysis?.version_mismatches.length || 0) +
-    (analysis?.incompatible_mods.length || 0);
+    (analysis?.incompatible_mods.length || 0) +
+    (analysis?.unchecked_dependencies?.length || 0);
 
   const totalLoaderIssues = loaderReport?.errors.length || 0;
 
@@ -702,6 +705,22 @@ function InstanceDependencyPanel({
                     {analysis.incompatible_mods.map((dep, i) => (
                       <div key={i}>
                         · <b>{dep.mod_id}</b> ↔ {dep.required_by.join(", ")}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {analysis.unchecked_dependencies && analysis.unchecked_dependencies.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  <div className="text-[11px] font-medium text-amber-500 flex items-center gap-1">
+                    <AlertTriangle className="size-3" />
+                    {t("launch.modDeps.uncheckedRequired")} ({analysis.unchecked_dependencies.length})
+                  </div>
+                  <div className="max-h-16 overflow-y-auto space-y-0.5 pr-1 text-[11px] text-muted-foreground">
+                    {analysis.unchecked_dependencies.map((dep, i) => (
+                      <div key={i} className="break-words">
+                        · {t("launch.modDeps.uncheckedVersion", { id: dep.mod_id, mods: dep.required_by.join(", ") })}
                       </div>
                     ))}
                   </div>

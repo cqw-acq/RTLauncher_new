@@ -1143,32 +1143,21 @@ pub(crate) fn file_sha1(path: &Path) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-/// Mod ids a jar declares. The primary id comes from `mod_parser`
-/// (fabric.mod.json, mods.toml, neoforge.mods.toml, mcmod.info); on top of that
-/// this reads what `mod_parser` skips but duplicate detection needs:
-/// quilt.mod.json, Fabric/Quilt `provides` and every `[[mods]]` entry. Where a
-/// jar declares no id, `mod_parser` makes one up from the file name; such an id
+/// Mod ids a jar declares in its metadata: fabric.mod.json, quilt.mod.json
+/// (with `provides`), every `[[mods]]` entry of a mods.toml and every `modid` of
+/// an mcmod.info. Where a jar declares no id, `mod_parser` makes one up from the
+/// file name; only what the metadata itself states is returned, so such an id
 /// is left out.
 pub(crate) fn jar_mod_ids(path: &Path) -> Vec<String> {
     let mut ids = Vec::new();
     if let Ok(file) = File::open(path) {
         if let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) {
-            let metadata = mod_metadata_texts(&mut archive);
-            if let Ok(info) = crate::handler::mod_parser::parse_mod_file(path) {
-                let quoted = [format!("\"{}\"", info.mod_id), format!("'{}'", info.mod_id)];
-                if metadata.iter().any(|content| quoted.iter().any(|id| content.contains(id))) {
-                    ids.push(info.mod_id);
-                }
-            }
-            if let Some(content) = read_zip_text(&mut archive, "fabric.mod.json") {
-                ids.extend(fabric_mod_json_ids(&content));
-            }
-            if let Some(content) = read_zip_text(&mut archive, "quilt.mod.json") {
-                ids.extend(quilt_mod_json_ids(&content));
-            }
-            for entry in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
-                if let Some(content) = read_zip_text(&mut archive, entry) {
-                    ids.extend(mods_toml_mod_ids(&content));
+            for (name, content) in mod_metadata_files(&mut archive) {
+                match name.as_str() {
+                    "fabric.mod.json" => ids.extend(fabric_mod_json_ids(&content)),
+                    "quilt.mod.json" => ids.extend(quilt_mod_json_ids(&content)),
+                    "mcmod.info" => ids.extend(mcmod_info_ids(&content)),
+                    _ => ids.extend(mods_toml_mod_ids(&content)),
                 }
             }
         }
@@ -1178,8 +1167,8 @@ pub(crate) fn jar_mod_ids(path: &Path) -> Vec<String> {
     ids
 }
 
-/// Contents of the metadata files `mod_parser` reads mod ids from.
-fn mod_metadata_texts<R: std::io::Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
+/// The metadata files mods declare their ids in, as (lowercase name, content).
+fn mod_metadata_files<R: std::io::Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Vec<(String, String)> {
     let names: Vec<String> = archive
         .file_names()
         .filter(|name| {
@@ -1189,12 +1178,16 @@ fn mod_metadata_texts<R: std::io::Read + std::io::Seek>(archive: &mut ZipArchive
                     | "meta-inf/neoforge.mods.toml"
                     | "meta-inf/forge.mods.toml"
                     | "fabric.mod.json"
+                    | "quilt.mod.json"
                     | "mcmod.info"
             )
         })
         .map(str::to_owned)
         .collect();
-    names.iter().filter_map(|name| read_zip_text(archive, name)).collect()
+    names
+        .iter()
+        .filter_map(|name| Some((name.to_ascii_lowercase(), read_zip_text(archive, name)?)))
+        .collect()
 }
 
 fn read_zip_text<R: std::io::Read + std::io::Seek>(
@@ -1216,6 +1209,19 @@ fn fabric_mod_json_ids(content: &str) -> Vec<String> {
         ids.extend(provides.iter().filter_map(|id| id.as_str()).map(str::to_owned));
     }
     ids
+}
+
+/// `modid` of every entry of an mcmod.info, a list or `{"modList": [...]}`.
+fn mcmod_info_ids(content: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(content.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let entries = json.as_array().or_else(|| json.get("modList").and_then(|list| list.as_array()));
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| json_string(entry, "modid"))
+        .collect()
 }
 
 fn quilt_mod_json_ids(content: &str) -> Vec<String> {
@@ -1796,14 +1802,15 @@ fn lowercase_file_names(dir: &Path) -> HashSet<String> {
 }
 
 /// Moves dependencies whose file name was taken in the download directory when
-/// it was indexed to the unresolved ones. The downloader considers such a file
-/// downloaded, whatever it contains, and the walk has already left out files
-/// known to be the same mod.
+/// it was indexed, or is taken by an earlier dependency of the same list, to the
+/// unresolved ones. The downloader considers such a file downloaded, whatever it
+/// contains, and the walk has already left out files known to be the same mod.
 fn report_file_name_conflicts(resolution: &mut ModDependencyResolution, taken_names: &HashSet<String>) {
+    let mut taken = taken_names.clone();
     let dependencies = std::mem::take(&mut resolution.dependencies);
     for dependency in dependencies {
         let file_name = extract_filename_from_url(&dependency.download_url);
-        if !taken_names.contains(&file_name.to_ascii_lowercase()) {
+        if taken.insert(file_name.to_ascii_lowercase()) {
             resolution.dependencies.push(dependency);
             continue;
         }
@@ -3493,12 +3500,21 @@ mod dependency_resolution_tests {
         write_jar(&dir, "iris.jar", &[("fabric.mod.json", r#"{"schemaVersion":1,"version":"1.0"}"#)]);
         write_jar(&dir, "old.jar", &[("mcmod.info", r#"[{"modid":"legacymod","name":"Legacy"}]"#)]);
         write_jar(&dir, "jei.jar", &[("mcmod.info", r#"[{"name":"Something"}]"#)]);
+        // The display name equals the id mod_parser derives from the file name.
+        write_jar(&dir, "rei.jar", &[("mcmod.info", r#"[{"name":"rei"}]"#)]);
+        write_jar(&dir, "pack.jar", &[(
+            "mcmod.info",
+            r#"{"modListVersion":2,"modList":[{"modid":"firstlegacy"},{"name":"No id"},{"modid":"secondlegacy"}]}"#,
+        )]);
+        write_jar(&dir, "forge-only.jar", &[("META-INF/forge.mods.toml", "[[mods]]\nmodId=\"forgeonly\"\n")]);
 
         // Reading the metadata must not turn the file name into a mod id.
-        for name in ["sodium.jar", "lithium.jar", "iris.jar", "jei.jar"] {
+        for name in ["sodium.jar", "lithium.jar", "iris.jar", "jei.jar", "rei.jar"] {
             assert!(jar_mod_ids(&dir.join(name)).is_empty(), "{}", name);
         }
         assert_eq!(jar_mod_ids(&dir.join("old.jar")), vec!["legacymod".to_string()]);
+        assert_eq!(jar_mod_ids(&dir.join("pack.jar")), vec!["firstlegacy".to_string(), "secondlegacy".to_string()]);
+        assert_eq!(jar_mod_ids(&dir.join("forge-only.jar")), vec!["forgeonly".to_string()]);
 
         let index = InstalledModIndex::scan(&dir);
         let installed = |name: &str| {
@@ -3508,6 +3524,7 @@ mod dependency_resolution_tests {
         };
         assert!(installed("legacymod"));
         assert!(!installed("sodium") && !installed("lithium") && !installed("iris") && !installed("jei"));
+        assert!(!installed("rei"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4003,6 +4020,24 @@ mod dependency_resolution_tests {
             }]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependencies_with_the_same_file_name_are_not_both_downloaded() {
+        let mut resolution = ModDependencyResolution {
+            dependencies: vec![plain_node("A", &[]).dependency, plain_node("B", &[]).dependency],
+            unresolved: Vec::new(),
+        };
+        resolution.dependencies[0].download_url = "https://cdn.modrinth.com/data/A/versions/1/Core.jar".to_string();
+        resolution.dependencies[1].download_url = "https://cdn.modrinth.com/data/B/versions/2/core.jar".to_string();
+        let first = resolution.dependencies[0].clone();
+        report_file_name_conflicts(&mut resolution, &HashSet::new());
+        // Both would land on the same path, and the second would count as done.
+        assert_eq!(resolution.dependencies, vec![first]);
+        assert_eq!(resolution.unresolved.len(), 1);
+        assert_eq!(resolution.unresolved[0].project_id, "B");
+        assert_eq!(resolution.unresolved[0].reason, UnresolvedDependencyReason::FileNameConflict);
+        assert_eq!(resolution.unresolved[0].detail.as_deref(), Some("core.jar"));
     }
 
     #[tokio::test]

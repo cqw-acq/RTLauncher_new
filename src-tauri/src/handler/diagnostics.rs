@@ -28,6 +28,10 @@ pub struct ModDependenciesAnalysis {
     pub missing_dependencies: Vec<ModDependencyIssue>,
     pub version_mismatches: Vec<ModDependencyIssue>,
     pub incompatible_mods: Vec<ModDependencyIssue>,
+    /// Required dependencies deep analysis could not check: Modrinth versions
+    /// whose project could not be looked up. `mod_id` holds the version id.
+    #[serde(default)]
+    pub unchecked_dependencies: Vec<ModDependencyIssue>,
     pub all_resolved: bool,
 }
 
@@ -40,6 +44,7 @@ pub fn analyze_mod_dependencies(instance_dir: &Path) -> ModDependenciesAnalysis 
             missing_dependencies: vec![],
             version_mismatches: vec![],
             incompatible_mods: vec![],
+            unchecked_dependencies: vec![],
             all_resolved: true,
         };
     }
@@ -107,6 +112,7 @@ pub fn analyze_mod_dependencies(instance_dir: &Path) -> ModDependenciesAnalysis 
         missing_dependencies,
         version_mismatches,
         incompatible_mods,
+        unchecked_dependencies: Vec::new(),
         all_resolved,
     }
 }
@@ -1367,11 +1373,24 @@ impl DependencyTarget {
         keys
     }
 
+    /// What an installed mod must match to count as this target. A query that is
+    /// only an id (a version or project id) is not a mod id, so it is not
+    /// compared with the ids installed jars declare.
     fn identity(&self) -> ModCandidateIdentity {
         ModCandidateIdentity {
             modrinth_project_id: self.modrinth_project_id.clone(),
-            names: vec![self.query.clone()],
+            names: if self.query_is_id() { Vec::new() } else { vec![self.query.clone()] },
             ..Default::default()
+        }
+    }
+
+    /// The target to search by name once the candidate its own platform gave
+    /// for it, with the slug `learned`, failed to install. A target known by id
+    /// only is searched under that slug; without one it is not searched at all.
+    fn searched_as(&self, learned: Option<&str>) -> Self {
+        match learned.map(str::trim) {
+            Some(slug) if self.query_is_id() && !slug.is_empty() => Self { query: slug.to_string(), ..self.clone() },
+            _ => self.clone(),
         }
     }
 
@@ -1489,7 +1508,8 @@ async fn lookup_dependency_candidates(
 ///   be installed. Dependencies are only followed from such mods, so checking it
 ///   terminates cycles; a candidate whose download failed is not in it, and the
 ///   same mod from the other platform is still tried. That platform is only
-///   searched when the known project could not be installed.
+///   searched when the known project could not be installed; a dependency
+///   known by id only is searched under the slug its own platform gave.
 /// * A mod that is already installed is not downloaded again, but the
 ///   dependencies of its installed version are completed: an earlier run may
 ///   have failed to download one of them. An installed file Modrinth does not
@@ -1546,15 +1566,20 @@ where
             handled = true;
         }
         let mut failed_sources: Vec<String> = Vec::new();
+        // The slug of the target's own project, learned from a direct candidate.
+        let mut learned_slug: Option<String> = None;
         for by_name in [false, true] {
             if handled {
                 break;
             }
-            let lookup = match by_name {
-                false => CandidateLookup::Direct,
-                true => CandidateLookup::Search { failed_sources: failed_sources.clone() },
+            let (lookup_target, lookup) = match by_name {
+                false => (target.clone(), CandidateLookup::Direct),
+                true => (
+                    target.searched_as(learned_slug.as_deref()),
+                    CandidateLookup::Search { failed_sources: failed_sources.clone() },
+                ),
             };
-            for candidate in candidates(target.clone(), lookup).await {
+            for candidate in candidates(lookup_target, lookup).await {
                 let keys = candidate_keys(&candidate.search_result);
                 // The same project reached through another reference or platform.
                 if keys.iter().any(|key| satisfied.contains(key)) {
@@ -1595,6 +1620,9 @@ where
                     InstallOutcome::Failed(error) => {
                         eprintln!("从 {} 下载 {} 失败: {}", source_name, target.query, error);
                         last_error = Some(error);
+                        if !by_name && learned_slug.is_none() {
+                            learned_slug = Some(candidate.search_result.slug.clone());
+                        }
                         failed_sources.push(source_name);
                     }
                 }
@@ -1984,7 +2012,6 @@ pub async fn deep_analyze_with_api(
 
     let mods = parse_mods_in_dir(mods_dir.to_string_lossy().to_string());
 
-    let mut api_missing: Vec<String> = Vec::new();
     let sem = Arc::new(tokio::sync::Semaphore::new(3));
     let mut tasks = Vec::new();
 
@@ -2013,23 +2040,56 @@ pub async fn deep_analyze_with_api(
         tasks.push(task);
     }
 
-    let task_results = join_all(tasks).await;
+    let requirements: Vec<(String, Vec<ApiDependency>)> = join_all(tasks)
+        .await
+        .into_iter()
+        .filter_map(|result| result.ok())
+        .map(|(mod_id, _name, deps)| (mod_id, deps))
+        .collect();
+    let installed_ids: HashSet<String> = mods.iter().map(|m| m.mod_id.clone()).collect();
+    add_api_requirements(&mut analysis, &installed_ids, requirements);
+
+    Ok(analysis)
+}
+
+/// Adds what the APIs say the installed mods require to `analysis`. A required
+/// Modrinth version whose project could not be looked up cannot be compared
+/// with the installed mods; it is listed as unchecked, so the analysis is not
+/// reported as resolved.
+fn add_api_requirements(
+    analysis: &mut ModDependenciesAnalysis,
+    installed_ids: &HashSet<String>,
+    requirements: Vec<(String, Vec<ApiDependency>)>,
+) {
     let mut api_required_map: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
 
-    for tr in task_results {
-        if let Ok((mod_id, _name, deps)) = tr {
-            for dep in deps {
-                if dep.dependency_type == "required" && !dep.is_version_only() && !is_platform_dep(&dep.mod_id) {
-                    api_required_map
-                        .entry(dep.mod_id.clone())
-                        .or_default()
-                        .push((mod_id.clone(), dep.version_range.clone().unwrap_or_default()));
-                }
+    for (mod_id, deps) in requirements {
+        for dep in deps {
+            if dep.dependency_type != "required" || is_platform_dep(&dep.mod_id) {
+                continue;
             }
+            if dep.is_version_only() {
+                let version_id = dep.modrinth_version_id.clone().unwrap_or_default();
+                match analysis.unchecked_dependencies.iter_mut().find(|issue| issue.mod_id == version_id) {
+                    Some(issue) if issue.required_by.contains(&mod_id) => {}
+                    Some(issue) => issue.required_by.push(mod_id.clone()),
+                    None => analysis.unchecked_dependencies.push(ModDependencyIssue {
+                        mod_id: version_id.clone(),
+                        mod_name: version_id,
+                        issue_type: "unchecked".to_string(),
+                        required_by: vec![mod_id.clone()],
+                        version: None,
+                        recommended_version: None,
+                    }),
+                }
+                continue;
+            }
+            api_required_map
+                .entry(dep.mod_id.clone())
+                .or_default()
+                .push((mod_id.clone(), dep.version_range.clone().unwrap_or_default()));
         }
     }
-
-    let installed_ids: std::collections::HashSet<String> = mods.iter().map(|m| m.mod_id.clone()).collect();
 
     for (dep_id, requesters) in &api_required_map {
         if !installed_ids.contains(dep_id) {
@@ -2046,15 +2106,13 @@ pub async fn deep_analyze_with_api(
                     recommended_version: recommended,
                 });
             }
-            api_missing.push(dep_id.clone());
         }
     }
 
     analysis.all_resolved = analysis.missing_dependencies.is_empty()
         && analysis.version_mismatches.is_empty()
-        && analysis.incompatible_mods.is_empty();
-
-    Ok(analysis)
+        && analysis.incompatible_mods.is_empty()
+        && analysis.unchecked_dependencies.is_empty();
 }
 
 fn format_timestamp() -> String {
@@ -3160,5 +3218,131 @@ mod dependency_install_tests {
             candidate_keys(&search_result("example_lib", String::new(), "c.jar")),
             candidate_keys(&search_result("examplelib", String::new(), "d.jar"))
         );
+    }
+
+    #[test]
+    fn id_only_targets_are_not_matched_by_declared_mod_ids() {
+        let mut index = InstalledModIndex::default();
+        index.add_jar("odd.jar", None, &["abcdefgh".to_string()]);
+        index.add_jar("sodium.jar", None, &["sodium".to_string()]);
+        let version = DependencyTarget::required_by(&version_only("abcdefgh"), 1);
+        assert!(index.find_exact(&version.identity()).is_none());
+        let curseforge = DependencyTarget::required_by(
+            &ApiDependency { mod_id: "curseforge_394468".to_string(), ..curseforge_only(394468) },
+            1,
+        );
+        assert!(curseforge.identity().names.is_empty());
+        assert!(index.find_exact(&DependencyTarget::root("sodium".to_string()).identity()).is_some());
+    }
+
+    #[tokio::test]
+    async fn version_id_matching_an_installed_mod_id_is_still_installed() {
+        let server = TestServer::start(vec![("/sodium.jar", mod_jar("sodium"))]);
+        let mods_dir = temp_mods_dir("version-named");
+        // A jar that happens to declare the version id as its mod id.
+        std::fs::write(mods_dir.join("odd.jar"), mod_jar("v1")).unwrap();
+        let found = vec![ModWithDeps {
+            search_result: search_result("sodium", format!("{}/sodium.jar", server.base), "sodium.jar"),
+            dependencies: Vec::new(),
+        }];
+        let (rows, _) = install_dependency_of_root(&mods_dir, version_only("v1"), found).await;
+        assert_eq!(rows, vec![row("root", true, "local"), row("v1", true, "modrinth")]);
+        assert_eq!(jar_names(&mods_dir), vec!["odd.jar", "root.jar", "sodium.jar"]);
+        let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    #[test]
+    fn id_only_targets_are_searched_by_a_learned_slug() {
+        let version = DependencyTarget::required_by(&version_only("v1"), 1);
+        assert_eq!(version.searched_as(Some("sodium")).query, "sodium");
+        assert_eq!(version.searched_as(Some("sodium")).searchable_platforms(&["modrinth".to_string()]), (false, true));
+        // Without a slug it stays unsearchable.
+        assert_eq!(version.searched_as(Some(" ")).searchable_platforms(&[]), (false, false));
+        assert_eq!(version.searched_as(None).searchable_platforms(&[]), (false, false));
+        // A target with a name keeps it.
+        assert_eq!(DependencyTarget::root("lithium".to_string()).searched_as(Some("sodium")).query, "lithium");
+    }
+
+    #[tokio::test]
+    async fn dependency_known_by_version_tries_the_other_platform_after_a_failed_install() {
+        let server = TestServer::start(vec![("/bad.jar", ERROR_PAGE.to_vec()), ("/good.jar", mod_jar("sodium"))]);
+        let direct = ModWithDeps {
+            search_result: search_result("sodium", format!("{}/bad.jar", server.base), "sodium-mr.jar"),
+            dependencies: Vec::new(),
+        };
+        let searched = {
+            let mut found = search_result("sodium", format!("{}/good.jar", server.base), "sodium-cf.jar");
+            found.source = "curseforge".to_string();
+            found.project_id = Some("394468".to_string());
+            ModWithDeps { search_result: found, dependencies: Vec::new() }
+        };
+        let mods_dir = temp_mods_dir("version-other-platform");
+        std::fs::write(mods_dir.join("root.jar"), mod_jar("root")).unwrap();
+        let mut index = identified_index(&mods_dir, &[("root", &[])]);
+        let lookups = std::cell::RefCell::new(Vec::new());
+        let results = install_dependency_tree(
+            &mods_dir,
+            &mut index,
+            "root".to_string(),
+            |target, lookup| {
+                lookups.borrow_mut().push((target.query.clone(), lookup.clone()));
+                std::future::ready(match lookup {
+                    CandidateLookup::Direct => vec![direct.clone()],
+                    CandidateLookup::Search { .. } => vec![searched.clone()],
+                })
+            },
+            |_| std::future::ready(vec![version_only("v1")]),
+        )
+        .await;
+        let rows: Vec<_> = results.into_iter().map(|result| (result.mod_id, result.success, result.source)).collect();
+        assert_eq!(rows, vec![row("root", true, "local"), row("v1", true, "curseforge")]);
+        assert_eq!(
+            lookups.into_inner(),
+            vec![
+                ("v1".to_string(), CandidateLookup::Direct),
+                ("sodium".to_string(), CandidateLookup::Search { failed_sources: vec!["modrinth".to_string()] }),
+            ]
+        );
+        assert_eq!(jar_names(&mods_dir), vec!["root.jar", "sodium-cf.jar"]);
+        let _ = std::fs::remove_dir_all(&mods_dir);
+    }
+
+    #[test]
+    fn unchecked_required_versions_keep_the_analysis_unresolved() {
+        let empty = ModDependenciesAnalysis {
+            total_mods: 2,
+            missing_dependencies: Vec::new(),
+            version_mismatches: Vec::new(),
+            incompatible_mods: Vec::new(),
+            unchecked_dependencies: Vec::new(),
+            all_resolved: true,
+        };
+        let installed: HashSet<String> = ["first", "second", "sodium"].iter().map(|id| id.to_string()).collect();
+        let sodium = ApiDependency {
+            mod_id: "sodium".to_string(),
+            slug: Some("sodium".to_string()),
+            modrinth_project_id: Some("AANobbMI".to_string()),
+            ..version_only("known")
+        };
+
+        let mut analysis = empty.clone();
+        add_api_requirements(
+            &mut analysis,
+            &installed,
+            vec![
+                ("first".to_string(), vec![sodium.clone(), version_only("gone")]),
+                ("second".to_string(), vec![version_only("gone")]),
+            ],
+        );
+        assert!(analysis.missing_dependencies.is_empty());
+        assert_eq!(analysis.unchecked_dependencies.len(), 1);
+        assert_eq!(analysis.unchecked_dependencies[0].mod_id, "gone");
+        assert_eq!(analysis.unchecked_dependencies[0].required_by, vec!["first", "second"]);
+        assert!(!analysis.all_resolved);
+
+        let mut resolved = empty;
+        add_api_requirements(&mut resolved, &installed, vec![("first".to_string(), vec![sodium])]);
+        assert!(resolved.unchecked_dependencies.is_empty());
+        assert!(resolved.all_resolved);
     }
 }

@@ -228,7 +228,9 @@
       "versionMismatch": "Version Mismatch",
       "loaderErrors": "Loader Errors",
       "scanNote": "Note: First analysis indexes mod metadata and may take a few seconds. Deep analysis calls Modrinth/CurseForge APIs to verify version compatibility.",
-      "allSatisfied": "All mod dependencies satisfied, no conflicts"
+      "allSatisfied": "All mod dependencies satisfied, no conflicts",
+      "uncheckedRequired": "Required dependencies that could not be checked",
+      "uncheckedVersion": "{mods} requires Modrinth version {id}, whose project could not be looked up"
     }
   },
   "panel": {

@@ -228,7 +228,9 @@
       "versionMismatch": "版本不匹配",
       "loaderErrors": "加载器报错",
       "scanNote": "提示：首次分析需要索引模组元数据，可能需要几秒。深度分析会调用 Modrinth/CurseForge API 验证版本兼容性。",
-      "allSatisfied": "所有模组依赖已满足，无冲突"
+      "allSatisfied": "所有模组依赖已满足，无冲突",
+      "uncheckedRequired": "无法确认的必需依赖",
+      "uncheckedVersion": "{mods} 需要 Modrinth 版本 {id}，查不到它属于哪个项目"
     }
   },
   "panel": {
