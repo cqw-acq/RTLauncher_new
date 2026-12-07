@@ -17,7 +17,8 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { useLaunchContext } from "@/components/launch/launch-provider";
 import { useI18n } from "@/components/i18n/use-i18n";
-import { useInstancePath } from "@/hooks/use-instance-path";
+import { useInstancePath, type InstancePathInfo } from "@/hooks/use-instance-path";
+import { resolveDependencyTarget } from "@/components/launch/mod-dependency-target";
 import { cn } from "@/lib/utils";
 
 interface ModDependencyIssue {
@@ -34,6 +35,8 @@ interface ModDependencyAnalysis {
   missing_dependencies: ModDependencyIssue[];
   version_mismatches: ModDependencyIssue[];
   incompatible_mods: ModDependencyIssue[];
+  /** Deep analysis only: required Modrinth versions whose project is unknown; `mod_id` is the version id. */
+  unchecked_dependencies?: ModDependencyIssue[];
   all_resolved: boolean;
 }
 
@@ -51,8 +54,11 @@ interface LoaderLogReport {
   summary: string;
 }
 
+// Platform mods the panel never offers to download. fabric-api is not listed:
+// it is installed like any other mod, and the backend skips it when a jar such
+// as Quilted Fabric API already provides it.
 const PLATFORM_DEPS = new Set([
-  "minecraft", "forge", "neoforge", "fabricloader", "fabric", "fabric-api",
+  "minecraft", "forge", "neoforge", "fabricloader", "fabric",
   "quilt_loader", "java", "liteloader", "minecraftforge", "fabric-api-base",
   "fabric-api-lookup-api-v1", "fabric-biome-api-v1", "fabric-block-api-v1",
   "fabric-blockrenderlayer-v1", "fabric-command-api-v1", "fabric-command-api-v2",
@@ -77,9 +83,26 @@ function is_platform_dep(mod_id: string): boolean {
 }
 
 export function ModDependencyPanel() {
+  const { instanceDir, selectedInstance, loading } = useInstancePath();
+  // Keyed by directory: analysis, reports, download results and progress belong
+  // to one instance, and responses that arrive after a switch are dropped.
+  return (
+    <InstanceDependencyPanel
+      key={instanceDir ?? ""}
+      instanceDir={instanceDir}
+      selectedInstance={selectedInstance}
+      loading={loading}
+    />
+  );
+}
+
+function InstanceDependencyPanel({
+  instanceDir,
+  selectedInstance,
+  loading: instanceLoading,
+}: Pick<InstancePathInfo, "instanceDir" | "selectedInstance" | "loading">) {
   const { t } = useI18n();
   const { config, logs } = useLaunchContext();
-  const { instanceDir, loading: instanceLoading } = useInstancePath();
 
   const [analysis, setAnalysis] = useState<ModDependencyAnalysis | null>(null);
   const [loaderReport, setLoaderReport] = useState<LoaderLogReport | null>(null);
@@ -90,16 +113,19 @@ export function ModDependencyPanel() {
   const [downloadResults, setDownloadResults] = useState<Record<string, { success: boolean; message: string; source: string }>>({});
   const [batchDownloading, setBatchDownloading] = useState(false);
 
+  // Until the instance scan finishes, the selected instance (and with it the
+  // Minecraft version and loader) is not known for the current game directory.
+  const actionsBlocked = !instanceDir || instanceLoading;
+
   const runAnalysis = useCallback(async (useDeep = false) => {
-    if (!instanceDir) return;
+    if (!instanceDir || instanceLoading) return;
     setLoading(true);
     if (useDeep) setDeepAnalyzing(true);
     try {
       if (useDeep) {
         const result = await invoke<any>("deep_analyze_with_api", {
           instanceDir,
-          mcVersion: config.minecraftVersion || config.versionName || "1.20.1",
-          loader: (config.loadName || "forge").toLowerCase().replace(/[^a-z]/g, ""),
+          ...resolveDependencyTarget(selectedInstance, config),
         });
         setAnalysis(result);
         setIsDeepAnalysis(true);
@@ -114,7 +140,7 @@ export function ModDependencyPanel() {
       setLoading(false);
       setDeepAnalyzing(false);
     }
-  }, [instanceDir, config]);
+  }, [instanceDir, instanceLoading, selectedInstance, config]);
 
   const refreshLoaderReport = useCallback(async () => {
     if (!instanceDir) return;
@@ -136,14 +162,17 @@ export function ModDependencyPanel() {
   const totalIssues =
     (analysis?.missing_dependencies.length || 0) +
     (analysis?.version_mismatches.length || 0) +
-    (analysis?.incompatible_mods.length || 0);
+    (analysis?.incompatible_mods.length || 0) +
+    (analysis?.unchecked_dependencies?.length || 0);
 
   const totalLoaderIssues = loaderReport?.errors.length || 0;
 
-  const mcParams = useMemo(() => ({
-    mcVersion: config.minecraftVersion || config.versionName || "1.20.1",
-    loader: (config.loadName || "forge").toLowerCase().replace(/[^a-z]/g, ""),
-  }), [config]);
+  // The backend only installs files built for this exact Minecraft version and
+  // loader, so take both from the scanned instance rather than its folder name.
+  const mcParams = useMemo(
+    () => resolveDependencyTarget(selectedInstance, config),
+    [selectedInstance, config],
+  );
 
   const markImmediatePass = useCallback((key: string, modId: string, extra: Record<string, { success: boolean; message: string; source: string }> = {}) => {
     setDownloadResults((prev) => ({
@@ -169,22 +198,17 @@ export function ModDependencyPanel() {
     }
   }, [instanceDir]);
 
+  // The `auto_download_with_dependencies` handlers do not check for an installed
+  // mod first: the backend does, and it still completes the dependencies an
+  // earlier attempt failed to download.
   const handleDownloadLoaderError = async (err: LoaderDependencyError) => {
-    if (!instanceDir) return;
+    if (actionsBlocked) return;
     const key = `loader_${err.mod_id}`;
     setDownloadResults((prev) => {
       const u = { ...prev };
       delete u[key];
       return u;
     });
-
-    const alreadyInstalled = await fastCheckModExists(err.mod_id);
-    if (alreadyInstalled) {
-      markImmediatePass(key, err.mod_id);
-      setTimeout(() => runAnalysis(isDeepAnalysis), 600);
-      setTimeout(refreshLoaderReport, 1000);
-      return;
-    }
 
     setDownloadingMods((prev) => ({ ...prev, [key]: "pending" }));
     try {
@@ -198,7 +222,7 @@ export function ModDependencyPanel() {
         newResults[r.mod_id] = { success: r.success, message: r.message, source: r.source };
       });
       newResults[key] = {
-        success: results.some((r: any) => r.success),
+        success: results.length > 0 && results.every((r: any) => r.success),
         message: results.map((r: any) => r.message).join("；"),
         source: "loader_based",
       };
@@ -220,7 +244,7 @@ export function ModDependencyPanel() {
   };
 
   const handleBatchDownloadLoaderErrors = async () => {
-    if (!instanceDir || !loaderReport?.errors.length) return;
+    if (actionsBlocked || !loaderReport?.errors.length) return;
     setBatchDownloading(true);
     const ids: string[] = loaderReport.errors
       .map((e) => e.mod_id)
@@ -229,15 +253,6 @@ export function ModDependencyPanel() {
     const allResults: Record<string, { success: boolean; message: string; source: string }> = {};
     for (const mid of deduped) {
       const key = `loader_${mid}`;
-      const alreadyInstalled = await fastCheckModExists(mid);
-      if (alreadyInstalled) {
-        allResults[key] = {
-          success: true,
-          message: `模组已存在，通过校验 (${mid})`,
-          source: "fastcheck",
-        };
-        continue;
-      }
       setDownloadingMods((prev) => ({ ...prev, [key]: "pending" }));
       try {
         const results = await invoke<any[]>("auto_download_with_dependencies", {
@@ -273,7 +288,7 @@ export function ModDependencyPanel() {
   };
 
   const handleDownloadSingle = async (modId: string) => {
-    if (!instanceDir) return;
+    if (actionsBlocked) return;
     setDownloadResults((prev) => {
       const updated = { ...prev };
       delete updated[modId];
@@ -324,14 +339,7 @@ export function ModDependencyPanel() {
   };
 
   const handleDownloadWithDeps = async (modId: string) => {
-    if (!instanceDir) return;
-    const alreadyInstalled = await fastCheckModExists(modId);
-    if (alreadyInstalled) {
-      markImmediatePass(modId, modId);
-      setTimeout(() => runAnalysis(isDeepAnalysis), 600);
-      setTimeout(refreshLoaderReport, 1000);
-      return;
-    }
+    if (actionsBlocked) return;
     setDownloadingMods((prev) => ({ ...prev, [modId]: "pending" }));
     try {
       const results = await invoke<any[]>("auto_download_with_dependencies", {
@@ -361,21 +369,12 @@ export function ModDependencyPanel() {
   };
 
   const handleBatchDownload = async () => {
-    if (!instanceDir || !analysis?.missing_dependencies.length) return;
+    if (actionsBlocked || !analysis?.missing_dependencies.length) return;
     setBatchDownloading(true);
     const missingIds = analysis.missing_dependencies.map((d) => d.mod_id);
     try {
       const allResults: Record<string, { success: boolean; message: string; source: string }> = {};
       for (const mid of missingIds) {
-        const alreadyInstalled = await fastCheckModExists(mid);
-        if (alreadyInstalled) {
-          allResults[mid] = {
-            success: true,
-            message: `模组已存在，通过校验 (${mid})`,
-            source: "fastcheck",
-          };
-          continue;
-        }
         setDownloadingMods((prev) => ({ ...prev, [mid]: "pending" }));
         try {
           const results = await invoke<any[]>("auto_download_with_dependencies", {
@@ -439,7 +438,7 @@ export function ModDependencyPanel() {
             variant="outline"
             size="sm"
             onClick={() => runAnalysis(true)}
-            disabled={deepAnalyzing}
+            disabled={deepAnalyzing || actionsBlocked}
             className="h-7 text-xs"
           >
             <AlertTriangle className="size-3 mr-1" />
@@ -450,14 +449,14 @@ export function ModDependencyPanel() {
             size="sm"
             className="h-7 w-7 p-0"
             onClick={() => runAnalysis(false)}
-            disabled={loading}
+            disabled={loading || actionsBlocked}
           >
             <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
           </Button>
         </div>
       </CardHeader>
       <CardContent className="py-0 px-4 pb-3">
-        {loading && !analysis ? (
+        {(loading || (instanceDir && instanceLoading)) && !analysis ? (
           <div className="flex items-center justify-center py-4 text-xs text-muted-foreground">
             <RefreshCw className="size-4 animate-spin mr-2" />
             {t("launch.modDeps.analyzing")}
@@ -497,7 +496,7 @@ export function ModDependencyPanel() {
                     <Button
                       size="sm"
                       onClick={handleBatchDownloadLoaderErrors}
-                      disabled={batchDownloading}
+                      disabled={batchDownloading || actionsBlocked}
                       className="h-6 text-[11px] bg-destructive hover:bg-destructive/90 text-white"
                     >
                       {batchDownloading ? (
@@ -552,7 +551,7 @@ export function ModDependencyPanel() {
                                 variant="outline"
                                 className="h-5 text-[10px] px-2 border-destructive/40 text-destructive hover:bg-destructive/10"
                                 onClick={() => handleDownloadLoaderError(err)}
-                                disabled={isDL || !!result}
+                                disabled={isDL || !!result || actionsBlocked}
                                 title="根据日志里报告的模组ID搜索安装（含依赖链）"
                               >
                                 {isDL ? (
@@ -590,7 +589,7 @@ export function ModDependencyPanel() {
                   <Button
                     size="sm"
                     onClick={handleBatchDownload}
-                    disabled={batchDownloading}
+                    disabled={batchDownloading || actionsBlocked}
                     className="h-6 text-xs bg-amber-600 hover:bg-amber-600/90 text-white"
                   >
                     {batchDownloading ? (
@@ -632,7 +631,7 @@ export function ModDependencyPanel() {
                               variant="outline"
                               className="h-5 text-[10px] px-2"
                               onClick={() => handleDownloadWithDeps(dep.mod_id)}
-                              disabled={isDL || !!result}
+                              disabled={isDL || !!result || actionsBlocked}
                             >
                               {isDL ? (
                                 <RefreshCw className="size-2.5 animate-spin" />
@@ -645,7 +644,7 @@ export function ModDependencyPanel() {
                               variant="ghost"
                               className="h-5 text-[10px] px-1"
                               onClick={() => handleDownloadSingle(dep.mod_id)}
-                              disabled={isDL || !!result}
+                              disabled={isDL || !!result || actionsBlocked}
                             >
                               {t("launch.modDeps.single")}
                             </Button>
@@ -681,7 +680,7 @@ export function ModDependencyPanel() {
                             variant="outline"
                             className="h-5 text-[10px] px-2 shrink-0"
                             onClick={() => handleDownloadSingle(dep.mod_id)}
-                            disabled={isUpdating || !!result}
+                            disabled={isUpdating || !!result || actionsBlocked}
                           >
                             {isUpdating ? (
                               <RefreshCw className="size-2.5 animate-spin" />
@@ -706,6 +705,22 @@ export function ModDependencyPanel() {
                     {analysis.incompatible_mods.map((dep, i) => (
                       <div key={i}>
                         · <b>{dep.mod_id}</b> ↔ {dep.required_by.join(", ")}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {analysis.unchecked_dependencies && analysis.unchecked_dependencies.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  <div className="text-[11px] font-medium text-amber-500 flex items-center gap-1">
+                    <AlertTriangle className="size-3" />
+                    {t("launch.modDeps.uncheckedRequired")} ({analysis.unchecked_dependencies.length})
+                  </div>
+                  <div className="max-h-16 overflow-y-auto space-y-0.5 pr-1 text-[11px] text-muted-foreground">
+                    {analysis.unchecked_dependencies.map((dep, i) => (
+                      <div key={i} className="break-words">
+                        · {t("launch.modDeps.uncheckedVersion", { id: dep.mod_id, mods: dep.required_by.join(", ") })}
                       </div>
                     ))}
                   </div>

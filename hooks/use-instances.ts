@@ -40,44 +40,52 @@ function loadInstances(instancesPath: string): Promise<InstanceData[]> {
   return request;
 }
 
+/** 扫描结果与它所属的目录放在一起，路径切换后旧目录的结果不会被当成新目录的。 */
+interface InstanceScan {
+  path: string | undefined;
+  instances: InstanceData[];
+  loading: boolean;
+  error: string | null;
+}
+
+const NO_INSTANCES: InstanceData[] = [];
+const NO_SCAN: InstanceScan = { path: undefined, instances: NO_INSTANCES, loading: false, error: null };
+
 /**
  * 扫描 instances 目录，返回所有实例的结构化信息。
+ *
+ * 返回值始终属于当前的 `instancesPath`：切换目录后、新目录扫描完成之前，
+ * `instances` 为空且 `loading` 为 true；新目录扫描失败时也不会留下旧目录的实例。
+ * 同一目录 refetch 期间继续返回上一次的列表。
  *
  * @param instancesPath  instances 目录的绝对路径（如 `<minecraftPath>/instance`）。
  *                       为空字符串或 undefined 时不发起请求。
  */
 export function useInstances(instancesPath?: string): UseInstancesReturn {
-  const [instances, setInstances] = useState<InstanceData[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const path = instancesPath || undefined;
+  const [scan, setScan] = useState<InstanceScan>(NO_SCAN);
   const requestIdRef = useRef(0);
 
   const fetch = useCallback(async () => {
     const requestId = ++requestIdRef.current;
-    if (!instancesPath) {
-      setInstances([]);
-      setLoading(false);
-      setError(null);
+    if (!path) {
+      setScan(NO_SCAN);
       return;
     }
 
-    setLoading(true);
-    setError(null);
+    const previousOf = (prev: InstanceScan) => (prev.path === path ? prev.instances : NO_INSTANCES);
+    setScan((prev) => ({ path, instances: previousOf(prev), loading: true, error: null }));
     try {
-      const data = await loadInstances(instancesPath);
+      const data = await loadInstances(path);
       if (requestId === requestIdRef.current) {
-        setInstances(data);
+        setScan({ path, instances: data, loading: false, error: null });
       }
     } catch (e) {
       if (requestId === requestIdRef.current) {
-        setError(String(e));
-      }
-    } finally {
-      if (requestId === requestIdRef.current) {
-        setLoading(false);
+        setScan((prev) => ({ path, instances: previousOf(prev), loading: false, error: String(e) }));
       }
     }
-  }, [instancesPath]);
+  }, [path]);
 
   useEffect(() => {
     void fetch();
@@ -86,10 +94,13 @@ export function useInstances(instancesPath?: string): UseInstancesReturn {
     };
   }, [fetch]);
 
+  // 路径刚切换的那一次渲染里 effect 还没执行，scan 仍是旧目录的结果。
+  const isCurrent = scan.path === path;
+
   return {
-    instances,
-    loading,
-    error,
+    instances: isCurrent ? scan.instances : NO_INSTANCES,
+    loading: isCurrent ? scan.loading : path !== undefined,
+    error: isCurrent ? scan.error : null,
     refetch: () => {
       void fetch();
     },

@@ -4,9 +4,20 @@ import { useState, useEffect, useMemo, useCallback } from "react";
 import { ArrowLeft, ChevronDown, Shield, FlaskConical, Loader2, Download, CheckCircle2, XCircle, Package, ExternalLink, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { invoke } from "@tauri-apps/api/core";
 import { useDownloadManager } from "@/components/download/download-provider";
+import {
+  createAttemptTracker,
+  downloadRequiredDependencies,
+  withFileNotice,
+  type FileDependencyNotice,
+  type ModDependencyResolution,
+} from "@/components/download/dependency-notice";
+import { useI18n } from "@/components/i18n/use-i18n";
 import { useSettings } from "@/components/settings/settings-provider";
+import { useInstancePath } from "@/hooks/use-instance-path";
+import { dependencyInstanceArgs } from "@/components/launch/mod-dependency-target";
 import { useRouter } from "next/navigation";
 import { useModFavorites } from "@/hooks/use-mod-favorites";
 import type { ModFavorite } from "@/lib/mod-favorites";
@@ -64,13 +75,6 @@ interface ParsedFile {
   loaderLabel: string;
   versionLabel: string;
   serverLabel: string;
-}
-
-interface ResolvedModDependency {
-  projectId: string;
-  projectSlug: string;
-  projectName: string;
-  downloadUrl: string;
 }
 
 function decodeUriSafe(s: string): string {
@@ -377,9 +381,14 @@ export default function ModDetailContent({ modId }: { modId: string }) {
   const [downloadingUrlToTaskId, setDownloadingUrlToTaskId] = useState<Map<string, number>>(new Map());
   const [filesError, setFilesError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<string | null>(null);
+  // One notice per downloaded file, each from that file's latest attempt.
+  const [dependencyNotices, setDependencyNotices] = useState<FileDependencyNotice[]>([]);
+  const [noticeAttempts] = useState(createAttemptTracker);
+  const { t } = useI18n();
   const { startModDownload, startResourceDownload, tasks } = useDownloadManager();
   const { settings } = useSettings();
   const { favorites, toggleFavorite } = useModFavorites();
+  const { instanceDir, selectedInstance } = useInstancePath();
 
   const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
   const forceType = urlParams?.get("forceType") || null;
@@ -813,6 +822,9 @@ export default function ModDetailContent({ modId }: { modId: string }) {
 
     const modName = liveInfo?.title || liveInfo?.slug || modId;
     const modSlug = liveInfo?.slug || modId;
+    const noticeFile = `${modName} ${file.versionLabel}`;
+    const noticeAttempt = noticeAttempts.start(noticeFile);
+    setDependencyNotices((notices) => withFileNotice(notices, noticeFile, null));
 
     // Infer mod loader from file information (unified parsing by tags, not file extension)
     // Priority: 1. UI subtitle loaderLabel (e.g., "Ornithe", "NeoForge")
@@ -896,35 +908,29 @@ export default function ModDetailContent({ modId }: { modId: string }) {
 
       if (!dependencyCommand) return;
 
-      void invoke<ResolvedModDependency[]>(dependencyCommand, {
-        projectSlug: modSlug,
-        mcVersion,
-        modLoader,
-        downloadUrl: file.url,
-      })
-        .then(async (dependencies) => {
-          await Promise.all(
-            dependencies.map(async (dependency) => {
-              try {
-                await startResourceDownload(
-                  "mod",
-                  dependency.projectSlug || dependency.projectId,
-                  `${dependency.projectName} (dependency)`,
-                  mcVersion,
-                  modLoader,
-                  dependency.downloadUrl,
-                );
-              } catch (error) {
-                console.error(`Failed to download dependency ${dependency.projectName}:`, error);
-              }
-            }),
-          );
-        })
-        .catch((error) => {
-          // The selected mod download is already running; dependency lookup
-          // failure should not turn it into a failed task.
-          console.warn("Failed to resolve required mod dependencies:", error);
-        });
+      // The selected mod download is already running; whatever happens to its
+      // dependencies only leads to a notice.
+      const notice = await downloadRequiredDependencies(
+        () => invoke<ModDependencyResolution>(dependencyCommand, {
+          projectSlug: modSlug,
+          mcVersion,
+          modLoader,
+          downloadUrl: file.url,
+          // Dependencies already in the selected instance are skipped as well.
+          ...dependencyInstanceArgs(selectedInstance, instanceDir),
+        }),
+        (dependency) => startResourceDownload(
+          "mod",
+          dependency.projectSlug || dependency.projectId,
+          `${dependency.projectName} (dependency)`,
+          mcVersion,
+          modLoader,
+          dependency.downloadUrl,
+        ),
+      );
+      if (noticeAttempts.isLatest(noticeFile, noticeAttempt)) {
+        setDependencyNotices((notices) => withFileNotice(notices, noticeFile, notice));
+      }
     }
   };
 
@@ -962,6 +968,17 @@ export default function ModDetailContent({ modId }: { modId: string }) {
         <ArrowLeft className="mr-2 size-4" />
         Back to Search
       </Button>
+
+      {dependencyNotices.map((notice) => (
+        <Alert key={notice.file} variant={notice.hintOnly ? "default" : "destructive"} className="mb-4 shrink-0">
+          <AlertTitle>
+            {t(notice.hintOnly ? "download.dependencyNotice.hintTitle" : "download.dependencyNotice.title", { file: notice.file })}
+          </AlertTitle>
+          {notice.lines.map((line) => (
+            <AlertDescription key={line.key} className="break-words">{t(line.key, line.values)}</AlertDescription>
+          ))}
+        </Alert>
+      ))}
 
       <div className="flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto">
         <div className="rounded-xl border border-border bg-card p-5">
