@@ -124,6 +124,34 @@ fn get_platform_identifier() -> &'static str {
     }
 }
 
+/// Mojang 清单里 macOS x86_64 的平台标识。Apple Silicon 上运行只有 x86_64
+/// natives 的旧版本时，用它下载经 Rosetta 2 运行的 Java（`mac-os-arm64` 没有 jre-legacy）。
+pub const MAC_X86_64_PLATFORM: &str = "mac-os";
+
+/// 运行时安装目录。指定平台时目录名带上平台，避免与本机架构的同名运行时混在一起。
+fn runtime_install_dir(base_path: &str, runtime_name: &str, platform: Option<&str>) -> PathBuf {
+    match platform {
+        Some(platform) => PathBuf::from(base_path).join(format!("{}-{}", runtime_name, platform)),
+        None => PathBuf::from(base_path).join(runtime_name),
+    }
+}
+
+fn pick_runtime<'a>(
+    manifest: &'a JavaManifest,
+    platform: &str,
+    runtime_name: &str,
+) -> Result<&'a JavaRuntime, String> {
+    manifest
+        .platforms
+        .get(platform)
+        .ok_or_else(|| format!("未找到平台 {} 的Java版本", platform))?
+        .runtimes
+        .get(runtime_name)
+        .ok_or_else(|| format!("未找到 Java 版本: {}", runtime_name))?
+        .first()
+        .ok_or_else(|| format!("Java 版本 {} 无可用下载", runtime_name))
+}
+
 #[tauri::command]
 pub async fn get_java_versions() -> Result<Vec<JavaVersionInfo>, String> {
     let client = crate::http_client::shared_client().await;
@@ -176,6 +204,18 @@ pub async fn download_java_runtime(
     task_id: u64,
     window: tauri::WebviewWindow,
 ) -> Result<DownloadResult, String> {
+    download_java_runtime_for_platform(runtime_name, base_path, task_id, window, None).await
+}
+
+/// `platform` 为 None 时下载本机架构的运行时；Some(MAC_X86_64_PLATFORM) 用于
+/// Apple Silicon 上下载经 Rosetta 2 运行的 x86_64 运行时。
+pub async fn download_java_runtime_for_platform(
+    runtime_name: String,
+    base_path: String,
+    task_id: u64,
+    window: tauri::WebviewWindow,
+    platform: Option<&str>,
+) -> Result<DownloadResult, String> {
     let client = crate::http_client::shared_client().await;
     let response = client
         .get(JAVA_MANIFEST_URL)
@@ -192,20 +232,11 @@ pub async fn download_java_runtime(
         .await
         .map_err(|e| format!("解析Java版本列表失败: {}", e))?;
 
-    let platform = get_platform_identifier();
-    let platform_data = manifest
-        .platforms
-        .get(platform)
-        .ok_or_else(|| format!("未找到平台 {} 的Java版本", platform))?;
-
-    let runtimes = platform_data
-        .runtimes
-        .get(&runtime_name)
-        .ok_or_else(|| format!("未找到 Java 版本: {}", runtime_name))?;
-
-    let runtime = runtimes
-        .first()
-        .ok_or_else(|| format!("Java 版本 {} 无可用下载", runtime_name))?;
+    let runtime = pick_runtime(
+        &manifest,
+        platform.unwrap_or_else(|| get_platform_identifier()),
+        &runtime_name,
+    )?;
 
     let version_name = &runtime.version.name;
     let manifest_url = &runtime.manifest.url;
@@ -229,7 +260,7 @@ pub async fn download_java_runtime(
         .map_err(|e| format!("解析Java文件列表失败: {}", e))?;
 
     let mut download_tasks = Vec::new();
-    let java_dir = PathBuf::from(&base_path).join(&runtime_name);
+    let java_dir = runtime_install_dir(&base_path, &runtime_name, platform);
     let java_exe_name = if cfg!(windows) {
         "bin/java.exe"
     } else {
@@ -684,4 +715,42 @@ async fn check_sha1(file: &mut File, expected: &str) -> Result<bool, String> {
     }
 
     Ok(format!("{:x}", hasher.finalize()) == expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_runtime, runtime_install_dir, JavaManifest, MAC_X86_64_PLATFORM};
+    use std::path::PathBuf;
+
+    /// 摘自 launchermeta 上的 Java 运行时清单（all.json）。
+    const MANIFEST: &str = r#"{
+        "mac-os": {"jre-legacy": [{"availability": {"group": 4477, "progress": 100},
+            "manifest": {"sha1": "78e31aa15b3f437f37263351436f63e0a96e0067", "size": 77882,
+                "url": "https://piston-meta.mojang.com/v1/packages/78e31aa15b3f437f37263351436f63e0a96e0067/manifest.json"},
+            "version": {"name": "8u74-cacert462b08", "released": "2025-10-07T07:43:14+00:00"}}]},
+        "mac-os-arm64": {"jre-legacy": [], "java-runtime-gamma": [{"availability": {"group": 9625, "progress": 100},
+            "manifest": {"sha1": "3f1400d21cf0e5c4ab38e9c884f27101e3dff916", "size": 96185,
+                "url": "https://piston-meta.mojang.com/v1/packages/3f1400d21cf0e5c4ab38e9c884f27101e3dff916/manifest.json"},
+            "version": {"name": "17.0.21.1-1", "released": "2026-11-30T15:54:19+00:00"}}]}
+    }"#;
+
+    #[test]
+    fn jre_legacy_is_only_published_for_x86_64_macs() {
+        let manifest: JavaManifest = serde_json::from_str(MANIFEST).unwrap();
+        assert!(pick_runtime(&manifest, "mac-os-arm64", "jre-legacy").is_err());
+        let runtime = pick_runtime(&manifest, MAC_X86_64_PLATFORM, "jre-legacy").unwrap();
+        assert_eq!(runtime.version.name, "8u74-cacert462b08");
+    }
+
+    #[test]
+    fn x86_64_runtimes_get_their_own_install_dir() {
+        assert_eq!(
+            runtime_install_dir("/java", "jre-legacy", None),
+            PathBuf::from("/java/jre-legacy")
+        );
+        assert_eq!(
+            runtime_install_dir("/java", "java-runtime-gamma", Some(MAC_X86_64_PLATFORM)),
+            PathBuf::from("/java/java-runtime-gamma-mac-os")
+        );
+    }
 }

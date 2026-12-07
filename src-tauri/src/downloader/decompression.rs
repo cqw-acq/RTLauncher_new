@@ -90,6 +90,14 @@ fn extract_library_paths_inner(
     let current_arch = std::env::consts::ARCH;
     let system_name = std::env::consts::OS;
     let is_windows = system_name == "windows";
+    // Apple Silicon 上没有 arm64 natives 的旧版本改用 x86_64 natives（配合 Rosetta 2），
+    // 判定与下载阶段共用 original_dwl::macos_natives_lack_arm64。
+    let x86_64_fallback = system_name == "macos"
+        && serde_json::from_str::<Value>(&json_data)
+            .ok()
+            .and_then(|v| v.get("libraries").and_then(|l| l.as_array()).cloned())
+            .is_some_and(|libs| super::original_dwl::macos_natives_lack_arm64(&libs));
+    let implicit_arch_ok = current_arch == "x86_64" || x86_64_fallback;
     let mut paths = Vec::new();
     let base_path = PathBuf::from(minecraft_path).join("libraries");
     let target_dir = PathBuf::from(minecraft_path)
@@ -103,7 +111,7 @@ fn extract_library_paths_inner(
             if path.contains("-natives") && match_system(path) {
                 let (arch_opt, is_implicit) = extract_arch_info(path);
                 let should_keep = match (arch_opt.as_deref(), is_implicit) {
-                    (_, true) if current_arch == "x86_64" => true,
+                    (_, true) if implicit_arch_ok => true,
                     (Some(arch), false) => match current_arch {
                         "x86_64" => arch == "x86_64",
                         "x86" => arch == "x86",
@@ -134,7 +142,7 @@ fn extract_library_paths_inner(
                         let (arch_opt, is_implicit) = extract_arch_info(path);
                         let should_keep = is_win64_case
                             || match (arch_opt.as_deref(), is_implicit) {
-                                (_, true) if current_arch == "x86_64" => true,
+                                (_, true) if implicit_arch_ok => true,
                                 (Some(arch), false) => match current_arch {
                                     "x86_64" => arch == "x86_64",
                                     "x86" => arch == "x86",
@@ -217,4 +225,59 @@ fn process_jar_file(jar_path: &str, target_dir: &Path) -> Result<(), Box<dyn Err
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_library_paths_inner;
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn write_native_jar(path: &Path, entry: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        zip.start_file(entry, zip::write::FileOptions::default())
+            .unwrap();
+        zip.write_all(b"x86_64 dylib placeholder").unwrap();
+        zip.finish().unwrap();
+    }
+
+    /// Apple Silicon 上，1.12.2 只有 x86_64 的 natives-osx，必须解压出来供
+    /// x86_64 Java（Rosetta 2）加载，而不是留下一个空的 natives 目录。
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn apple_silicon_extracts_x86_64_natives_for_legacy_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let version_dir = root.join("versions").join("1.12.2");
+        fs::create_dir_all(&version_dir).unwrap();
+        let json = include_str!("testdata/1.12.2.json");
+        fs::write(version_dir.join("1.12.2.json"), json).unwrap();
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        for lib in v["libraries"].as_array().unwrap() {
+            if let Some(path) = lib["downloads"]["classifiers"]["natives-osx"]["path"].as_str() {
+                let dylib = if path.contains("lwjgl-platform/2.9.2") {
+                    "liblwjgl.dylib"
+                } else {
+                    "other.dylib"
+                };
+                write_native_jar(&root.join("libraries").join(path), dylib);
+            }
+        }
+
+        let extracted = extract_library_paths_inner(root.to_str().unwrap(), "1.12.2").unwrap();
+
+        assert!(
+            extracted
+                .iter()
+                .any(|p| p.ends_with("lwjgl-platform-2.9.2-nightly-20140822-natives-osx.jar")),
+            "未解压 LWJGL 2.9.2 natives-osx: {:?}",
+            extracted
+        );
+        assert!(version_dir
+            .join("1.12.2-natives")
+            .join("liblwjgl.dylib")
+            .exists());
+    }
 }
