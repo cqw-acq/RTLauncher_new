@@ -17,7 +17,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { useLaunchContext } from "@/components/launch/launch-provider";
 import { useI18n } from "@/components/i18n/use-i18n";
-import { useInstancePath } from "@/hooks/use-instance-path";
+import { useInstancePath, type InstancePathInfo } from "@/hooks/use-instance-path";
 import { resolveDependencyTarget } from "@/components/launch/mod-dependency-target";
 import { cn } from "@/lib/utils";
 
@@ -81,9 +81,26 @@ function is_platform_dep(mod_id: string): boolean {
 }
 
 export function ModDependencyPanel() {
+  const { instanceDir, selectedInstance, loading } = useInstancePath();
+  // Keyed by directory: analysis, reports, download results and progress belong
+  // to one instance, and responses that arrive after a switch are dropped.
+  return (
+    <InstanceDependencyPanel
+      key={instanceDir ?? ""}
+      instanceDir={instanceDir}
+      selectedInstance={selectedInstance}
+      loading={loading}
+    />
+  );
+}
+
+function InstanceDependencyPanel({
+  instanceDir,
+  selectedInstance,
+  loading: instanceLoading,
+}: Pick<InstancePathInfo, "instanceDir" | "selectedInstance" | "loading">) {
   const { t } = useI18n();
   const { config, logs } = useLaunchContext();
-  const { instanceDir, selectedInstance, loading: instanceLoading } = useInstancePath();
 
   const [analysis, setAnalysis] = useState<ModDependencyAnalysis | null>(null);
   const [loaderReport, setLoaderReport] = useState<LoaderLogReport | null>(null);
@@ -202,7 +219,7 @@ export function ModDependencyPanel() {
         newResults[r.mod_id] = { success: r.success, message: r.message, source: r.source };
       });
       newResults[key] = {
-        success: results.some((r: any) => r.success),
+        success: results.length > 0 && results.every((r: any) => r.success),
         message: results.map((r: any) => r.message).join("；"),
         source: "loader_based",
       };
@@ -436,7 +453,7 @@ export function ModDependencyPanel() {
         </div>
       </CardHeader>
       <CardContent className="py-0 px-4 pb-3">
-        {loading && !analysis ? (
+        {(loading || (instanceDir && instanceLoading)) && !analysis ? (
           <div className="flex items-center justify-center py-4 text-xs text-muted-foreground">
             <RefreshCw className="size-4 animate-spin mr-2" />
             {t("launch.modDeps.analyzing")}
