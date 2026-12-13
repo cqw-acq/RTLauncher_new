@@ -14,11 +14,12 @@ import {
 } from "@/components/download/version-filter-bar";
 import { useMinecraftVersions } from "@/hooks/use-minecraft-versions";
 import { slideInFromRight, slideInFromLeft, fadeIn } from "@/lib/motion";
-import { useDownloadManager } from "@/components/download/download-provider";
 import { useI18n, type TranslationKey } from "@/components/i18n/use-i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { useRouter } from "next/navigation";
 import type { MinecraftVersion, MinecraftVersionType } from "@/types";
+import { useJavaRuntimeDownloads } from "./use-java-runtime-downloads";
+import { JavaDownloadTab } from "./java-download-tab";
 
 // -------- English search --------
 type EnglishCategory = "mod" | "modpack" | "resourcepack" | "shaders" | "datapack" | "worlds";
@@ -132,13 +133,6 @@ export default function DownloadPage() {
     useState<MinecraftVersion | null>(null);
 
   const [tab, setTab] = useState<"minecraft" | "java" | "chinese" | "english" | "favorites">("minecraft");
-
-  // Java 下载状态
-  const [javaVersions, setJavaVersions] = useState<{ name: string; version: string }[]>([]);
-  const [javaVersionsLoading, setJavaVersionsLoading] = useState(false);
-  const [javaMessage, setJavaMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
-  const [javaVersionFilter, setJavaVersionFilter] = useState<"all" | "jre" | "jdk">("all");
-  const [javaSearchQuery, setJavaSearchQuery] = useState("");
 
   // 中文检索状态
   const [chineseSearchQuery, setChineseSearchQuery] = useState("");
@@ -429,72 +423,8 @@ export default function DownloadPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, englishCategory]);
 
-  // Use download manager to track Java download tasks
-  const { startJavaDownload, cancelDownload, tasks } = useDownloadManager();
-
-  useEffect(() => {
-    invoke<string>("get_java_download_dir").then(setJavaBasePath).catch(() => {});
-  }, []);
-  const [javaBasePath, setJavaBasePath] = useState("");
-
-  const loadJavaVersions = async () => {
-    setJavaVersionsLoading(true);
-    try {
-      const result = await invoke<{ name: string; version: string }[]>("get_java_versions");
-      setJavaVersions(result);
-    } catch (err) {
-      setJavaMessage({ type: "error", text: t("download.failedToGetJavaVersions", { error: String(err) }) });
-    } finally {
-      setJavaVersionsLoading(false);
-    }
-  };
-
-  // Load version list when switching to Java tab
-  useEffect(() => {
-    if (tab === "java" && javaVersions.length === 0 && !javaVersionsLoading) {
-      loadJavaVersions();
-    }
-  }, [tab]);
-
-  const handleJavaDownload = async (runtimeName: string) => {
-    if (!javaBasePath) {
-      setJavaMessage({ type: "error", text: t("download.downloadPathNotReady") });
-      return;
-    }
-    setJavaMessage(null);
-    try {
-      const taskId = await startJavaDownload(runtimeName);
-      const result = await invoke<{ message: string; java_path: string }>("download_java_runtime", {
-        runtimeName,
-        basePath: javaBasePath,
-        taskId,
-      });
-      setJavaMessage({ type: "success", text: result.message });
-      try {
-        await invoke("validate_java_path", { javaPath: result.java_path });
-      } catch { /* ignore */ }
-    } catch (err) {
-      setJavaMessage({ type: "error", text: t("download.downloadFailed", { error: String(err) }) });
-    }
-  };
-
-  // Filter Java versions
-  const filteredJavaVersions = useMemo(() => {
-    return javaVersions.filter((v) => {
-      if (javaSearchQuery &&
-          !v.name.toLowerCase().includes(javaSearchQuery.toLowerCase()) &&
-          !v.version.toLowerCase().includes(javaSearchQuery.toLowerCase())) {
-        return false;
-      }
-      if (javaVersionFilter !== "all") {
-        const isJre = v.name.toLowerCase().includes("jre") ||
-                    v.name.toLowerCase().includes("jfx");
-        if (javaVersionFilter === "jre" && !isJre) return false;
-        if (javaVersionFilter === "jdk" && isJre) return false;
-      }
-      return true;
-    });
-  }, [javaVersions, javaVersionFilter, javaSearchQuery]);
+  // Java 下载状态和逻辑：在页面顶层调用，切 tab 时列表和筛选不会被重置
+  const javaRuntimeDownloads = useJavaRuntimeDownloads(tab, t);
 
   const filteredVersions = useMemo(() => {
     return versions.filter((v) => {
@@ -656,144 +586,7 @@ onClick={() => setTab("favorites")}
             </div>}
 
             {/* Java download */}
-            {tab === "java" && <div className="flex-1 min-h-0 flex flex-col gap-4 mt-4">
-              <div className="shrink-0">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex items-center gap-1">
-                    <Button
-                      variant={javaVersionFilter === "all" ? "default" : "ghost"}
-                      size="sm"
-                      onClick={() => setJavaVersionFilter("all")}
-                      className="text-xs"
-                    >
-                      {t("download.all")}
-                    </Button>
-                    <Button
-                      variant={javaVersionFilter === "jre" ? "default" : "ghost"}
-                      size="sm"
-                      onClick={() => setJavaVersionFilter("jre")}
-                      className="text-xs"
-                    >
-                      JRE
-                    </Button>
-                    <Button
-                      variant={javaVersionFilter === "jdk" ? "default" : "ghost"}
-                      size="sm"
-                      onClick={() => setJavaVersionFilter("jdk")}
-                      className="text-xs"
-                    >
-                      JDK
-                    </Button>
-                  </div>
-                  <div className="relative w-64">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
-                    <Input
-                      placeholder={t("download.searchJavaPlaceholder")}
-                      value={javaSearchQuery}
-                      onChange={(e) => setJavaSearchQuery(e.target.value)}
-                      className="pl-9 h-8 text-sm"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <AnimatePresence mode="wait">
-                {javaVersionsLoading ? (
-                  <motion.div
-                    key="loading"
-                    className="flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground"
-                    variants={fadeIn}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
-                  >
-                    <Loader2 className="size-8 animate-spin" />
-                    <p className="text-sm">{t("download.loadingVersionList")}</p>
-                  </motion.div>
-                ) : javaMessage && javaMessage.type === "error" ? (
-                  <motion.div
-                    key="error"
-                    className="flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground"
-                    variants={fadeIn}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
-                  >
-                    <AlertCircle className="size-8 text-destructive" />
-                    <p className="text-sm">{t("download.failedToGetVersionList")}</p>
-                    <p className="text-xs">{javaMessage.text}</p>
-                    <Button variant="outline" size="sm" onClick={loadJavaVersions} className="mt-2 gap-2">
-                      <RefreshCw className="size-3.5" />
-                      {t("download.retry")}
-                    </Button>
-                  </motion.div>
-                ) : filteredJavaVersions.length === 0 ? (
-                  <motion.div
-                    key="empty"
-                    className="flex flex-1 flex-col items-center justify-center gap-3 text-muted-foreground py-16"
-                    variants={fadeIn}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
-                  >
-                    <Coffee className="size-10 opacity-40" />
-                    <p className="text-sm">{t("download.noMatchingJavaVersions")}</p>
-                  </motion.div>
-                ) : (
-                  <motion.div
-                    key="list"
-                    className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-border bg-card"
-                    variants={fadeIn}
-                    initial="initial"
-                    animate="animate"
-                    exit="exit"
-                  >
-                    {filteredJavaVersions.map((v, index) => {
-                      const isDownloading = tasks.some(t =>
-                        t.label === v.name && t.status === "downloading"
-                      );
-                      const task = tasks.find(t => t.label === v.name);
-                      return (
-                        <button
-                          key={v.name}
-                          type="button"
-                          onClick={() => handleJavaDownload(v.name)}
-                          className="group flex w-full items-center justify-between px-4 py-3 hover:bg-accent/50 transition-colors duration-200 border-b border-border last:border-b-0 text-left"
-                          disabled={isDownloading}
-                        >
-                          <div className="flex items-center gap-4 min-w-0">
-                            <div className="flex flex-col gap-0.5">
-                              <span className="font-semibold text-sm leading-none">
-                                {v.name}
-                              </span>
-                              <span className="text-xs text-muted-foreground">
-                                {v.version}
-                              </span>
-                            </div>
-                          </div>
-
-                          {task && task.status === "downloading" && task.progress !== undefined && (
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs text-muted-foreground">
-                                {task.progress.toFixed(1)}%
-                              </span>
-                            </div>
-                          )}
-
-                          <div className="flex items-center gap-2">
-                            {task && task.status === "downloading" ? (
-                              <Loader2 className="size-4 text-primary animate-spin" />
-                            ) : (
-                              <Download className="size-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity duration-200" />
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>}
+            {tab === "java" && <JavaDownloadTab {...javaRuntimeDownloads} t={t} />}
 
             {/* Chinese search (new version: based on local moddata.db) */}
             {tab === "chinese" && <div className="flex-1 min-h-0 flex flex-col gap-4 mt-4">
