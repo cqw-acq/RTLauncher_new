@@ -281,6 +281,10 @@ pub async fn process_version(
     } else {
         "linux"
     };
+    let x86_64_fallback = serde_json::from_str::<serde_json::Value>(&json_content)
+        .ok()
+        .and_then(|v| v.get("libraries").and_then(|l| l.as_array()).cloned())
+        .is_some_and(|libs| macos_natives_lack_arm64(&libs));
     for lib in version_data.libraries {
         if check_rules(&lib.rules, os_type) {
             if let Some(artifact) = lib.downloads.artifact {
@@ -295,7 +299,7 @@ pub async fn process_version(
             }
         }
         for native in lib.downloads.classifiers.values() {
-            if should_download_native(&native.path) {
+            if should_download_native(&native.path, x86_64_fallback) {
                 let official_url = format!("https://libraries.minecraft.net/{}", native.path);
                 let mirror_url = format!("{}/maven/{}", MIRROR_URL, native.path);
                 tasks.push(DownloadTask {
@@ -443,16 +447,16 @@ fn check_rules(rules: &[Rule], os_type: &str) -> bool {
     }
     allowed
 }
-fn get_system_tags() -> Vec<&'static str> {
-    match env::consts::OS {
+fn get_system_tags(os: &str) -> Vec<&'static str> {
+    match os {
         "windows" => vec!["-windows"],
         "linux" => vec!["-linux"],
         "macos" => vec!["-macos", "-osx"],
         _ => vec![],
     }
 }
-fn match_native_system(path: &str) -> bool {
-    let system_tags = get_system_tags();
+fn match_native_system(path: &str, os: &str) -> bool {
+    let system_tags = get_system_tags(os);
     if system_tags.is_empty() {
         return false;
     }
@@ -485,20 +489,33 @@ fn extract_arch_info(path: &str) -> (Option<String>, bool) {
         !has_arch,
     )
 }
-fn should_download_native(path: &str) -> bool {
+fn should_download_native(path: &str, x86_64_fallback: bool) -> bool {
+    native_matches_platform(path, env::consts::OS, env::consts::ARCH, x86_64_fallback)
+}
+/// natives 路径是否属于当前平台。
+///
+/// `x86_64_fallback` 由 [`macos_natives_lack_arm64`] 按整个版本计算：版本在 macOS
+/// 上没有任何 arm64 natives 时为 true，此时 Apple Silicon 也选用未标架构的
+/// （x86_64）natives，启动时配套使用 x86_64 Java（见 launcher/java_runtime.rs）。
+pub(crate) fn native_matches_platform(
+    path: &str,
+    os: &str,
+    current_arch: &str,
+    x86_64_fallback: bool,
+) -> bool {
     if !path.contains("-natives") {
         return false;
     }
-    let is_windows = env::consts::OS == "windows";
+    let is_windows = os == "windows";
     let is_win64_case = is_windows && path.contains("natives-windows-64");
-    if !match_native_system(path) && !is_win64_case {
+    if !match_native_system(path, os) && !is_win64_case {
         return false;
     }
-    let current_arch = env::consts::ARCH;
     let (arch_opt, is_implicit) = extract_arch_info(path);
     is_win64_case
         || match (arch_opt.as_deref(), is_implicit) {
-            (_, true) => current_arch == "x86_64",
+            // 未标架构的 natives 是 x86_64 构建
+            (_, true) => current_arch == "x86_64" || (x86_64_fallback && os == "macos"),
             (Some(arch), false) => match current_arch {
                 "x86_64" => arch == "x86_64",
                 "x86" => arch == "x86",
@@ -507,6 +524,66 @@ fn should_download_native(path: &str) -> bool {
             },
             _ => false,
         }
+}
+/// 按官方规则判断库在某个系统上是否启用（只看 `os.name`）。
+fn json_rules_allow_os(rules: Option<&serde_json::Value>, os_name: &str) -> bool {
+    let Some(rules) = rules.and_then(|r| r.as_array()).filter(|r| !r.is_empty()) else {
+        return true;
+    };
+    let mut allowed = false;
+    for rule in rules {
+        let os_match = rule
+            .get("os")
+            .and_then(|os| os.get("name"))
+            .and_then(|n| n.as_str())
+            .map_or(true, |name| name == os_name);
+        if os_match {
+            allowed = rule.get("action").and_then(|a| a.as_str()) == Some("allow");
+        }
+    }
+    allowed
+}
+
+/// 版本在 macOS 上的 natives 是否全都没有 arm64 构建。
+///
+/// 1.18.2 及更早的版本（LWJGL 2 / LWJGL 3.2）只提供未标架构的 `natives-osx` /
+/// `natives-macos`，里面只有 x86_64（及 i386）库；Apple Silicon 上只能用 x86_64
+/// Java 经 Rosetta 2 加载它们，与官方启动器一致（Mojang 的 `mac-os-arm64` 平台
+/// 没有 `jre-legacy` 运行时）。1.19 起提供 `natives-macos-arm64`，不受影响。
+pub(crate) fn macos_natives_lack_arm64(libraries: &[serde_json::Value]) -> bool {
+    let is_arm64 = |classifier: &str| {
+        let c = classifier.to_ascii_lowercase();
+        c.ends_with("-arm64") || c.ends_with("-aarch64") || c.ends_with("-aarch_64")
+    };
+    let mut has_macos_natives = false;
+    for lib in libraries {
+        if !json_rules_allow_os(lib.get("rules"), "osx") {
+            continue;
+        }
+        let classifier = if let Some(c) = lib
+            .get("natives")
+            .and_then(|n| n.get("osx"))
+            .and_then(|c| c.as_str())
+        {
+            c.replace("${arch}", "64")
+        } else {
+            match lib
+                .get("name")
+                .and_then(|n| n.as_str())
+                .and_then(|n| n.split(':').nth(3))
+            {
+                Some(c) if c.starts_with("natives-macos") || c.starts_with("natives-osx") => {
+                    c.to_string()
+                }
+                _ => continue,
+            }
+        };
+        if is_arm64(&classifier) {
+            return false;
+        }
+        has_macos_natives = true;
+    }
+    has_macos_natives
 }
 async fn fetch_version_url(version: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
     let client = shared_client().await;
@@ -534,4 +611,91 @@ async fn fetch_version_url(version: &str) -> Result<String, Box<dyn Error + Send
         })
         .map(Ok)
         .unwrap_or_else(|| Ok(format!("{}/version/{}/json", MIRROR_URL, version)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{macos_natives_lack_arm64, native_matches_platform};
+    use serde_json::{json, Value};
+
+    fn fixture_libraries(text: &str) -> Vec<Value> {
+        let v: Value = serde_json::from_str(text).unwrap();
+        v["libraries"].as_array().unwrap().clone()
+    }
+
+    fn natives_osx_paths(libs: &[Value]) -> Vec<String> {
+        libs.iter()
+            .filter_map(|l| l["downloads"]["classifiers"]["natives-osx"]["path"].as_str())
+            .map(str::to_string)
+            .collect()
+    }
+
+    const LWJGL2_OSX: &str = "org/lwjgl/lwjgl/lwjgl-platform/2.9.2-nightly-20140822/lwjgl-platform-2.9.2-nightly-20140822-natives-osx.jar";
+
+    #[test]
+    fn legacy_versions_have_no_arm64_natives_on_macos() {
+        // 1.12.2：LWJGL 2.9.2 / jinput / java-objc-bridge 只有 natives-osx（x86_64）
+        let v1_12_2 = fixture_libraries(include_str!("testdata/1.12.2.json"));
+        assert!(macos_natives_lack_arm64(&v1_12_2));
+        // 1.16.5：LWJGL 3.2.1 只有 natives-macos（x86_64）
+        let v1_16_5 = fixture_libraries(include_str!("testdata/1.16.5.json"));
+        assert!(macos_natives_lack_arm64(&v1_16_5));
+    }
+
+    #[test]
+    fn versions_shipping_arm64_natives_do_not_need_rosetta() {
+        // 1.19+ 的形状：natives-macos 与 natives-macos-arm64 并列，规则只限定 osx
+        let osx = json!([{ "action": "allow", "os": { "name": "osx" } }]);
+        let v1_19 = vec![
+            json!({ "name": "org.lwjgl:lwjgl:3.3.1" }),
+            json!({ "name": "org.lwjgl:lwjgl:3.3.1:natives-macos", "rules": osx }),
+            json!({ "name": "org.lwjgl:lwjgl:3.3.1:natives-macos-arm64", "rules": osx }),
+        ];
+        assert!(!macos_natives_lack_arm64(&v1_19));
+        // 没有任何 macOS natives 的版本也不需要 Rosetta
+        assert!(!macos_natives_lack_arm64(&[
+            json!({ "name": "com.google.guava:guava:21.0" })
+        ]));
+    }
+
+    #[test]
+    fn apple_silicon_selects_x86_64_natives_when_version_has_no_arm64_build() {
+        let libs = fixture_libraries(include_str!("testdata/1.12.2.json"));
+        let fallback = macos_natives_lack_arm64(&libs);
+        let paths = natives_osx_paths(&libs);
+        assert!(paths.iter().any(|p| p == LWJGL2_OSX));
+        for path in &paths {
+            assert!(
+                native_matches_platform(path, "macos", "aarch64", fallback),
+                "Apple Silicon 上应下载/解压供 Rosetta 使用的 x86_64 natives: {}",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn apple_silicon_prefers_arm64_natives_when_available() {
+        let x64 = "org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-macos.jar";
+        let arm64 = "org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-macos-arm64.jar";
+        assert!(native_matches_platform(arm64, "macos", "aarch64", false));
+        assert!(!native_matches_platform(x64, "macos", "aarch64", false));
+    }
+
+    #[test]
+    fn other_platforms_keep_previous_selection() {
+        // Intel Mac：未标架构的 natives 一直视为 x86_64
+        assert!(native_matches_platform(
+            LWJGL2_OSX, "macos", "x86_64", false
+        ));
+        // Rosetta 兜底只用于 macOS：Linux / Windows on ARM 不变
+        let linux = "org/lwjgl/lwjgl/lwjgl-platform/2.9.2-nightly-20140822/lwjgl-platform-2.9.2-nightly-20140822-natives-linux.jar";
+        assert!(!native_matches_platform(linux, "linux", "aarch64", true));
+        let windows = "org/lwjgl/lwjgl/lwjgl-platform/2.9.2-nightly-20140822/lwjgl-platform-2.9.2-nightly-20140822-natives-windows.jar";
+        assert!(!native_matches_platform(
+            windows, "windows", "aarch64", true
+        ));
+        assert!(native_matches_platform(windows, "windows", "x86_64", false));
+        // 其它系统的 natives 永远不选
+        assert!(!native_matches_platform(linux, "macos", "aarch64", true));
+    }
 }
