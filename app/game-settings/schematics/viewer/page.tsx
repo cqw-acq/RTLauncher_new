@@ -8,64 +8,9 @@ import { Label } from "@/components/ui/label";
 import { useI18n } from "@/components/i18n/use-i18n";
 import type { AppLanguage } from "@/components/settings/settings-provider";
 import { useRouter } from "next/navigation";
-
-declare global {
-  interface Window {
-    deepslate: any;
-    glMatrix: any;
-    deepslateResources: any;
-    loadDeepslateResources: (image: HTMLImageElement) => any;
-    readLitematicFromNBTData: (nbtdata: any) => any;
-    getMaterialList: (litematic: any) => Record<string, number>;
-    structureFromLitematic: (litematic: any, y_min?: number, y_max?: number) => any;
-    setStructure: (structure: any, reset_view?: boolean) => void;
-    render: () => void;
-    createRenderCanvas: (canvas: HTMLCanvasElement) => void;
-    destroyRenderCanvas: () => void;
-    structureLitematic: any;
-  }
-}
-
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binaryString = atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
-
-function loadScript(src: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) { resolve(); return; }
-    const script = document.createElement("script");
-    script.src = src;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`Failed to load ${src}`));
-    document.head.appendChild(script);
-  });
-}
-
-async function loadScriptAsUMD(src: string, globalName: string): Promise<void> {
-  const resp = await fetch(src);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${src}`);
-  const code = await resp.text();
-  const factory = new Function("module", "exports", "define", "global", "window", "self", `${code}\n; return module.exports;`);
-  const module = { exports: {} as any };
-  const exports = module.exports;
-  const define = (deps: any, factoryFn: any) => {
-    const args = deps.map((d: string) => d === "exports" ? exports : (window as any)[d.replace(/^\.\//, "")] || {});
-    module.exports = factoryFn ? factoryFn(...args) : deps;
-  };
-  (define as any).amd = true;
-  const ctx = typeof window !== "undefined" ? window : typeof self !== "undefined" ? self : globalThis;
-  const result = factory.call(ctx, module, exports, define, ctx, window || ctx, self || ctx);
-  const exposed = result && Object.keys(result).length ? result : (module.exports && Object.keys(module.exports).length ? module.exports : null);
-  if (exposed && !(window as any)[globalName]) {
-    (window as any)[globalName] = exposed;
-  }
-}
+import { LOCAL_FILES, fetchWithFallback, loadScript, loadScriptFallback } from "./viewer-scripts";
+import { base64ToArrayBuffer, downloadMaterialListCSV } from "./viewer-helpers";
+import { MaterialListEntries } from "./material-list-entries";
 
 export default function SchematicViewerPage() {
   const router = useRouter();
@@ -95,12 +40,6 @@ export default function SchematicViewerPage() {
   useEffect(() => {
     let cancelled = false;
 
-    const LOCAL_FILES = [
-      { name: "assets.js", path: "/schematic-viewer/assets.js" },
-      { name: "deepslate.js", path: "/schematic-viewer/deepslate.js" },
-      { name: "gl-matrix-min.js", path: "/schematic-viewer/gl-matrix-min.js" },
-    ];
-
     (async function checkLocalFiles() {
       const status: Record<string, boolean> = {};
       for (const f of LOCAL_FILES) {
@@ -116,52 +55,6 @@ export default function SchematicViewerPage() {
 
     async function init() {
       try {
-        const CDN_URLS = [
-          "https://cdn.jsdelivr.net/npm",
-          "https://unpkg.com",
-          "https://unpkg.zhimg.com",
-        ];
-
-        async function fetchWithFallback(path: string, localPath?: string): Promise<string> {
-          if (localPath) {
-            try {
-              const resp = await fetch(localPath);
-              if (resp.ok) return await resp.text();
-            } catch {}
-          }
-          for (const base of CDN_URLS) {
-            try {
-              const resp = await fetch(`${base}${path}`);
-              if (resp.ok) return await resp.text();
-            } catch {}
-          }
-          throw new Error(`All sources (local + CDN) failed for ${path}`);
-        }
-
-        async function loadScriptFallback(path: string, localPath?: string, ensureGlobal?: string): Promise<void> {
-          if (localPath) {
-            try {
-              if (ensureGlobal) {
-                await loadScriptAsUMD(localPath, ensureGlobal);
-              } else {
-                await loadScript(localPath);
-              }
-              return;
-            } catch {}
-          }
-          for (const base of CDN_URLS) {
-            try {
-              if (ensureGlobal) {
-                await loadScriptAsUMD(`${base}${path}`, ensureGlobal);
-              } else {
-                await loadScript(`${base}${path}`);
-              }
-              return;
-            } catch {}
-          }
-          throw new Error(`All sources (local + CDN) failed for ${path}`);
-        }
-
         await Promise.all([
           loadScriptFallback("/deepslate@0.10.1/dist/deepslate.js", "/schematic-viewer/deepslate.js", "deepslate"),
           loadScriptFallback("/gl-matrix@3.4.3/gl-matrix-min.js", "/schematic-viewer/gl-matrix-min.js", "glMatrix"),
@@ -428,17 +321,7 @@ if (typeof assets !== "undefined") { window.assets = assets; }`);
 
   const exportCSV = useCallback(() => {
     if (!blockCounts) return;
-    const csvContent = Object.entries(blockCounts)
-      .sort(([, a], [, b]) => b - a)
-      .map(([key, val]) => `${key},${val}`)
-      .join("\n");
-    const blob = new Blob([csvContent], { type: "text/csv" });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "MaterialList.csv";
-    a.click();
-    window.URL.revokeObjectURL(url);
+    downloadMaterialListCSV(blockCounts);
   }, [blockCounts]);
 
   useEffect(() => {
@@ -657,17 +540,7 @@ if (typeof assets !== "undefined") { window.assets = assets; }`);
                 </div>
               </div>
               <div className="overflow-y-auto max-h-[calc(80vh-48px)]" style={{ columnWidth: "auto" }}>
-                {Object.entries(blockCounts)
-                  .sort(([, a], [, b]) => b - a)
-                  .map(([key, val]) => (
-                    <div
-                      key={key}
-                      className="flex items-center justify-between px-4 py-1.5 text-xs border-b border-zinc-800/50 last:border-0 hover:bg-zinc-800/50"
-                    >
-                      <span className="truncate mr-2 text-zinc-300">{key.replace("minecraft:", "")}</span>
-                      <span className="font-mono text-zinc-500 flex-shrink-0">{val.toLocaleString()}</span>
-                    </div>
-                  ))}
+                <MaterialListEntries blockCounts={blockCounts} />
               </div>
             </div>
           )}
