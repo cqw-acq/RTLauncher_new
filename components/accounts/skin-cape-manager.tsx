@@ -16,26 +16,18 @@ import {
   type MCSkinInfo,
   type MCCapeInfo,
 } from "@/lib/auth";
-import { X, Check, Upload, Trash2, RefreshCw, Shirt, Sparkles, AlertCircle } from "lucide-react";
+import { X, RefreshCw, Shirt, AlertCircle } from "lucide-react";
 import { overlayFade, scaleIn } from "@/lib/motion";
-import type { Account } from "@/types";
 import { cn } from "@/lib/utils";
 import { useAccountContext } from "@/components/accounts/account-provider";
-
-interface SkinCapeManagerProps {
-  account: Account;
-  onClose: () => void;
-}
-
-type TabType = "skins" | "capes";
-
-function normalizeTextureUrl(url?: string | null): string {
-  if (!url) return "";
-  if (url.startsWith("http://")) {
-    return "https://" + url.slice(7);
-  }
-  return url;
-}
+import {
+  normalizeTextureUrl,
+  type SkinCapeManagerProps,
+  type TabType,
+} from "@/components/accounts/skin-cape-manager-helpers";
+import { SkinUploadPanel } from "@/components/accounts/skin-upload-panel";
+import { SkinList } from "@/components/accounts/skin-list";
+import { CapeList } from "@/components/accounts/cape-list";
 
 export function SkinCapeManager({ account: initialAccount, onClose }: SkinCapeManagerProps) {
   const { updateProfile } = useAccountContext();
@@ -377,168 +369,27 @@ export function SkinCapeManager({ account: initialAccount, onClose }: SkinCapeMa
               {!loading && tab === "skins" && (
                 <div className="space-y-4">
                   {/* 上传皮肤 */}
-                  <div className="border-2 border-dashed rounded-lg p-4 bg-muted/30">
-                    <div className="flex flex-col sm:flex-row items-center gap-4">
-                      <div className="flex-1 w-full">
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          accept="image/png"
-                          className="hidden"
-                          onChange={handleFileChange}
-                        />
-                        <div className="flex items-center gap-3">
-                          {uploadPreview ? (
-                            <img
-                              src={uploadPreview}
-                              alt="皮肤预览"
-                              className="size-16 rounded-md bg-muted object-contain border shadow-sm"
-                            />
-                          ) : (
-                            <div className="size-16 rounded-md bg-muted flex items-center justify-center border">
-                              <Sparkles className="size-6 text-muted-foreground" />
-                            </div>
-                          )}
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-medium">上传新皮肤</p>
-                            <p className="text-xs text-muted-foreground">
-                              选择 64x64 或 64x32 的 PNG 皮肤图片
-                            </p>
-                            <div className="flex flex-wrap items-center gap-2 mt-2">
-                              <Button
-                                size="sm"
-                                onClick={() => fileInputRef.current?.click()}
-                              >
-                                <Upload className="size-4 mr-1" />
-                                选择文件
-                              </Button>
-                              {uploadPreview && (
-                                <>
-                                  <div className="flex items-center gap-2 text-xs">
-                                    <label className="flex items-center gap-1 cursor-pointer">
-                                      <input
-                                        type="radio"
-                                        name="skin-variant"
-                                        value="classic"
-                                        checked={uploadVariant === "classic"}
-                                        onChange={() => setUploadVariant("classic")}
-                                      />
-                                      <span>经典</span>
-                                    </label>
-                                    <label className="flex items-center gap-1 cursor-pointer">
-                                      <input
-                                        type="radio"
-                                        name="skin-variant"
-                                        value="slim"
-                                        checked={uploadVariant === "slim"}
-                                        onChange={() => setUploadVariant("slim")}
-                                      />
-                                      <span>细胳膊</span>
-                                    </label>
-                                  </div>
-                                  <Button
-                                    size="sm"
-                                    variant="default"
-                                    onClick={handleUpload}
-                                    disabled={busyAction !== null}
-                                  >
-                                    {busyAction === "upload" ? (
-                                      <RefreshCw className="size-4 mr-1 animate-spin" />
-                                    ) : (
-                                      <Check className="size-4 mr-1" />
-                                    )}
-                                    上传并使用
-                                  </Button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  <SkinUploadPanel
+                    fileInputRef={fileInputRef}
+                    handleFileChange={handleFileChange}
+                    uploadPreview={uploadPreview}
+                    uploadVariant={uploadVariant}
+                    setUploadVariant={setUploadVariant}
+                    handleUpload={handleUpload}
+                    busyAction={busyAction}
+                  />
 
                   {/* 皮肤列表 */}
-                  {skins.length === 0 ? (
-                    <p className="text-center text-sm text-muted-foreground py-6">
-                      该账户暂无皮肤，请在上方上传或前往 minecraft.net 管理
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                      {skins.map((skin) => {
-                        const isActive = skin.id === activeSkinId;
-                        const isBusy = busyAction === `activate-${skin.id}` || busyAction === `delete-${skin.id}`;
-                        return (
-                          <div
-                            key={skin.id}
-                            className={cn(
-                              "rounded-lg border p-3 flex flex-col items-center gap-2 transition-all",
-                              isActive && "border-primary bg-primary/5 shadow-sm"
-                            )}
-                          >
-                            <div className="relative size-20 rounded-md bg-muted overflow-hidden border shadow-sm flex items-center justify-center">
-                              {!failedSkinIds[skin.id] ? (
-                                <img
-                                  src={textureBase64Map[skin.url] || normalizeTextureUrl(skin.url)}
-                                  alt=""
-                                  className="size-full object-contain"
-                                  onError={() => {
-                                    if (!textureBase64Map[skin.url]) {
-                                      setFailedSkinIds((prev) => ({ ...prev, [skin.id]: true }));
-                                    }
-                                  }}
-                                />
-                              ) : (
-                                <Shirt className="size-8 text-muted-foreground/50" />
-                              )}
-                              <div className="absolute inset-0 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity bg-black/20 pointer-events-none">
-                                <Shirt className="size-8 text-white/50" />
-                              </div>
-                            </div>
-                            <div className="text-xs text-center space-y-0.5 w-full">
-                              <p className="font-medium truncate">
-                                {skin.alias || "未命名"}
-                              </p>
-                              <p className="text-muted-foreground">
-                                {skin.variant}
-                              </p>
-                              {isActive && (
-                                <p className="text-primary text-[10px] font-semibold">
-                                  ● 当前使用
-                                </p>
-                              )}
-                            </div>
-                            <div className="flex gap-1 w-full">
-                              {!isActive && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="flex-1 text-xs"
-                                  onClick={() => handleActivateSkin(skin.id, skin.variant)}
-                                  disabled={busyAction !== null}
-                                >
-                                  {isBusy ? (
-                                    <RefreshCw className="size-3 animate-spin" />
-                                  ) : (
-                                    "使用"
-                                  )}
-                                </Button>
-                              )}
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => handleDeleteSkin(skin.id)}
-                                disabled={busyAction !== null}
-                                title="删除此皮肤"
-                              >
-                                <Trash2 className="size-3.5 text-muted-foreground hover:text-destructive" />
-                              </Button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  <SkinList
+                    skins={skins}
+                    activeSkinId={activeSkinId}
+                    busyAction={busyAction}
+                    failedSkinIds={failedSkinIds}
+                    setFailedSkinIds={setFailedSkinIds}
+                    textureBase64Map={textureBase64Map}
+                    handleActivateSkin={handleActivateSkin}
+                    handleDeleteSkin={handleDeleteSkin}
+                  />
                 </div>
               )}
 
@@ -568,60 +419,15 @@ export function SkinCapeManager({ account: initialAccount, onClose }: SkinCapeMa
                     </div>
                   )}
 
-                  {capes.length === 0 ? (
-                    <p className="text-center text-sm text-muted-foreground py-6">
-                      该账户暂无可用披风
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                      {capes.map((cape) => {
-                        const isActive = cape.id === activeCapeId;
-                        const isBusy = busyAction === `cape-${cape.id}`;
-                        return (
-                          <div
-                            key={cape.id}
-                            className={cn(
-                              "rounded-lg border p-3 flex flex-col items-center gap-2 transition-all cursor-pointer hover:shadow-md",
-                              isActive && "border-primary bg-primary/5 shadow-sm"
-                            )}
-                            onClick={() => handleSetCape(cape.id)}
-                          >
-                            <div className="relative size-20 rounded-md bg-muted overflow-hidden border shadow-sm flex items-center justify-center">
-                              {!failedCapeIds[cape.id] ? (
-                                <img
-                                  src={textureBase64Map[cape.url] || normalizeTextureUrl(cape.url)}
-                                  alt=""
-                                  className="size-full object-contain"
-                                  onError={() => {
-                                    if (!textureBase64Map[cape.url]) {
-                                      setFailedCapeIds((prev) => ({ ...prev, [cape.id]: true }));
-                                    }
-                                  }}
-                                />
-                              ) : (
-                                <Sparkles className="size-8 text-muted-foreground/50" />
-                              )}
-                            </div>
-                            <div className="text-xs text-center space-y-0.5 w-full">
-                              <p className="font-medium truncate">
-                                {cape.alias || "未命名"}
-                              </p>
-                              {isActive && (
-                                <p className="text-primary text-[10px] font-semibold">
-                                  ● 已装备
-                                </p>
-                              )}
-                              {isBusy && !isActive && (
-                                <p className="text-muted-foreground text-[10px]">
-                                  切换中...
-                                </p>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  <CapeList
+                    capes={capes}
+                    activeCapeId={activeCapeId}
+                    busyAction={busyAction}
+                    failedCapeIds={failedCapeIds}
+                    setFailedCapeIds={setFailedCapeIds}
+                    textureBase64Map={textureBase64Map}
+                    handleSetCape={handleSetCape}
+                  />
                 </div>
               )}
             </CardContent>
