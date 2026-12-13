@@ -48,134 +48,18 @@ import {
   buildCurseforgeFilesUrl,
   filterCurseforgeFilesByGameVersion,
 } from "@/components/modpack/curseforge-api";
-
-// =============================================================================
-// 搜索结果数据结构
-// =============================================================================
-
-type CategoryId = "mod" | "modpack" | "resourcepack" | "shaders" | "datapack" | "worlds";
-
-interface SearchHit {
-  slug: string;
-  title: string;
-  description?: string;
-  iconUrl?: string;
-  downloads?: number;
-  categories?: string[];
-  game_versions?: string[];
-  updated?: string;
-  author?: string;
-  source: "modrinth" | "curseforge";
-  project_type?: string;
-  external_url?: string;
-  client_side?: "required" | "optional" | "unsupported";
-  server_side?: "required" | "optional" | "unsupported";
-}
-
-// =============================================================================
-// CurseForge API Key
-// =============================================================================
-
-const CURSEFORGE_API_KEY = "$2a$10$VTAFCxje5a1Jkqv0aGWjQ.fULedAEPctDqppOkNMRVv.edVnG7KQ6";
-const CURSEFORGE_HEADERS = {
-  "x-api-key": CURSEFORGE_API_KEY,
-  Accept: "application/json",
-  "User-Agent": "RTLauncher/1.0",
-};
-const MODRINTH_HEADERS = {
-  Accept: "application/json",
-  "User-Agent": "RTLauncher/1.0",
-};
-
-interface ParsedModrinthVersion {
-  id: string;
-  project_id: string;
-  version_number: string;
-  game_versions: string[];
-  loaders: string[];
-  files: Array<{
-    url: string;
-    filename: string;
-    primary: boolean;
-    size: number;
-    hashes: { sha1: string; sha512: string; sha256?: string };
-  }>;
-  date_published: string;
-  version_type: string;
-  dependencies: Array<{
-    version_id?: string | null;
-    project_id?: string | null;
-    dependency_type: string;
-  }>;
-}
-
-function pickPrimaryFile(v: any): ParsedModrinthVersion["files"][number] | null {
-  if (!v || !Array.isArray(v.files) || v.files.length === 0) return null;
-  const primary = v.files.find((f: any) => f.primary === true);
-  return primary || v.files[0];
-}
-
-function defaultSubfolderForCategory(cat: CategoryId, projectType?: string): string {
-  const t = (projectType || cat).toLowerCase();
-  if (t.startsWith("modpack")) return "";
-  if (t.startsWith("resourcepack") || t === "resource pack") return "resourcepacks";
-  if (t.startsWith("shader")) return "shaderpacks";
-  if (t.startsWith("datapack") || t === "data pack") return "datapacks";
-  if (t.startsWith("world")) return "saves";
-  return "mods";
-}
-
-function parseModrinthVersion(v: any): ParsedModrinthVersion | null {
-  const primary = pickPrimaryFile(v);
-  if (!primary || !v?.id) return null;
-  return {
-    id: String(v.id),
-    project_id: String(v.project_id || ""),
-    version_number: String(v.version_number || ""),
-    game_versions: Array.isArray(v.game_versions) ? v.game_versions : [],
-    loaders: Array.isArray(v.loaders) ? v.loaders : [],
-    files: [primary],
-    date_published: String(v.date_published || ""),
-    version_type: String(v.version_type || "release"),
-    dependencies: Array.isArray(v.dependencies) ? v.dependencies : [],
-  };
-}
-
-function environmentRequirementLabel(
-  value: "required" | "optional" | "unsupported",
-): string {
-  if (value === "required") return "必须";
-  if (value === "optional") return "可选";
-  return "不支持";
-}
-
-// =============================================================================
-// MC 版本：模糊匹配
-// =============================================================================
-
-function findBestMatchingVersion(
-  query: string,
-  versions: { id: string; type: string; releaseDate: string }[],
-): { id: string; type: string; releaseDate: string } | null {
-  const q = query.trim().toLowerCase();
-  if (!q) return null;
-  // 1) 精确匹配
-  const exact = versions.find((v) => v.id.toLowerCase() === q);
-  if (exact) return exact;
-  // 2) 前缀匹配（优先 release）
-  const prefixMatches = versions.filter((v) => v.id.toLowerCase().startsWith(q));
-  if (prefixMatches.length > 0) {
-    const release = prefixMatches.find((v) => v.type === "release");
-    return release || prefixMatches[0];
-  }
-  // 3) 包含匹配
-  const contains = versions.filter((v) => v.id.toLowerCase().includes(q));
-  if (contains.length > 0) {
-    const release = contains.find((v) => v.type === "release");
-    return release || contains[0];
-  }
-  return null;
-}
+import {
+  type CategoryId,
+  type SearchHit,
+  type ParsedModrinthVersion,
+  CURSEFORGE_HEADERS,
+  MODRINTH_HEADERS,
+  defaultSubfolderForCategory,
+  parseModrinthVersion,
+  environmentRequirementLabel,
+  findBestMatchingVersion,
+} from "@/components/modpack/modpack-builder-utils";
+import { SearchResultItem } from "@/components/modpack/modpack-builder-search-result";
 
 // =============================================================================
 // 主组件
@@ -1567,55 +1451,14 @@ export function ModpackBuilder({
               </div>
               <div className="divide-y divide-border max-h-[35vh] overflow-y-auto">
                 {results.map((hit, idx) => (
-                  <button
+                  <SearchResultItem
                     key={idx}
-                    onClick={() => openHit(hit)}
-                    className={`w-full text-left p-3 hover:bg-accent/50 transition-colors flex items-center gap-3 ${
-                      activeHit?.slug === hit.slug && activeHit?.source === hit.source
-                        ? "bg-accent/40"
-                        : ""
-                    }`}
-                  >
-                    {hit.iconUrl ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        src={hit.iconUrl}
-                        alt=""
-                        className="w-10 h-10 rounded-lg object-cover bg-muted shrink-0"
-                        onError={(e) => {
-                          (e.currentTarget as HTMLImageElement).style.display = "none";
-                        }}
-                      />
-                    ) : (
-                      <div className="w-10 h-10 rounded-lg bg-muted shrink-0 flex items-center justify-center">
-                        <Box className="size-4 text-muted-foreground" />
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="font-medium text-sm truncate">{hit.title}</div>
-                      <div className="text-xs text-muted-foreground truncate">
-                        {hit.description || "—"}
-                      </div>
-                      <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground flex-wrap">
-                        <Badge
-                          variant={hit.source === "modrinth" ? "default" : "outline"}
-                          className="text-[10px] py-0"
-                        >
-                          {hit.source}
-                        </Badge>
-                        <Badge variant="outline" className="text-[10px] py-0">
-                          {category === "modpack"
-                            ? `支持 ${hit.game_versions?.join(", ") || "未知 MC 版本"}`
-                            : `MC ${matchedVersion?.id}`}
-                        </Badge>
-                        <span>{hit.downloads?.toLocaleString()} {t("modpack.modpackBuilder.downloads")}</span>
-                        {hit.author && <span>· {hit.author}</span>}
-                      </div>
-                    </div>
-                    <span className="shrink-0 text-xs font-medium text-primary flex items-center gap-1">
-                      选择版本 <ChevronDown className="size-3.5" />
-                    </span>
-                  </button>
+                    hit={hit}
+                    activeHit={activeHit}
+                    category={category}
+                    matchedVersion={matchedVersion}
+                    openHit={openHit}
+                  />
                 ))}
               </div>
             </div>
