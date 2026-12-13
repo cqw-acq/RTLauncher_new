@@ -6,16 +6,10 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Package,
   ArrowLeft,
-  UploadCloud,
   Loader2,
   CheckCircle2,
   AlertCircle,
-  FileArchive,
   RefreshCw,
-  FolderOpen,
-  Play,
-  Trash2,
-  HardDrive,
   Sparkles,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -23,59 +17,14 @@ import { Badge } from "@/components/ui/badge";
 import { fadeSlideUp } from "@/lib/motion";
 import { useDownloadManager } from "@/components/download/download-provider";
 
-interface ParsedModpackInfo {
-  name: string;
-  mc_version: string;
-  loader_type: string;
-  loader_version: string | null;
-  source_file: string;
-  file_size: number;
-}
-
-interface CachedModpackEntry {
-  name: string;
-  mc_version: string;
-  file_name: string;
-  full_path: string;
-  file_size: number;
-  format: string;
-}
-
-type InstallStatus =
-  | { kind: "idle" }
-  | { kind: "parsing" }
-  | { kind: "parsed"; info: ParsedModpackInfo }
-  | { kind: "success"; message: string; instanceName: string | null }
-  | { kind: "error"; message: string };
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function loaderTypeLabel(t: string): string {
-  const map: Record<string, string> = {
-    vanilla: "原版",
-    forge: "Forge",
-    neoforge: "NeoForge",
-    fabric: "Fabric",
-    quilt: "Quilt",
-    liteloader: "LiteLoader",
-    optifine: "OptiFine",
-  };
-  return map[t] || t;
-}
-
-function formatLabel(format: string): string {
-  const map: Record<string, string> = {
-    modrinth: "Modrinth",
-    curseforge: "CurseForge",
-    unknown: "未知格式",
-  };
-  return map[format] || format;
-}
+import type {
+  ParsedModpackInfo,
+  CachedModpackEntry,
+  InstallStatus,
+} from "./modpacks-helpers";
+import { ModpackDropZone } from "./modpack-drop-zone";
+import { ParsedModpackDetails } from "./parsed-modpack-details";
+import { CachedModpackCard } from "./cached-modpack-card";
 
 /**
  * 整合包管理页面
@@ -354,55 +303,13 @@ export default function ModpackManagementPage() {
       {/* 主体内容 */}
       <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
         {/* 拖放区 */}
-        <div
-          ref={dropRef}
-          className={`relative rounded-2xl border-2 border-dashed transition-all ${
-            dragOver
-              ? "border-foreground bg-accent/30"
-              : "border-border bg-card/30 hover:bg-accent/20"
-          } p-8 flex flex-col items-center justify-center gap-3`}
-        >
-          <div className="flex size-14 items-center justify-center rounded-2xl bg-muted">
-            {installStatus.kind === "parsing" ? (
-              <Loader2 className="size-7 animate-spin text-foreground" />
-            ) : installStatus.kind === "success" ? (
-              <CheckCircle2 className="size-7 text-foreground" />
-            ) : installStatus.kind === "error" ? (
-              <AlertCircle className="size-7 text-foreground" />
-            ) : (
-              <UploadCloud className="size-7 text-foreground" />
-            )}
-          </div>
-
-          <div className="text-center">
-            <p className="text-sm font-medium">拖入整合包文件到这里</p>
-            <p className="text-xs text-muted-foreground mt-1">
-              支持 .mrpack (Modrinth) 和 .zip (CurseForge) 格式
-            </p>
-          </div>
-
-          <div className="flex gap-2 mt-1">
-            <Button
-              size="sm"
-              variant="outline"
-              className="gap-1.5"
-              onClick={pickFileManually}
-            >
-              <FolderOpen className="size-3.5" />
-              <span className="text-xs">选择文件</span>
-            </Button>
-            {installStatus.kind !== "idle" && (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="gap-1.5"
-                onClick={resetAll}
-              >
-                <span className="text-xs">重置</span>
-              </Button>
-            )}
-          </div>
-        </div>
+        <ModpackDropZone
+          dropRef={dropRef}
+          dragOver={dragOver}
+          installStatus={installStatus}
+          pickFileManually={pickFileManually}
+          resetAll={resetAll}
+        />
 
         {/* 状态 / 解析结果 / 安装进度 */}
         <AnimatePresence mode="wait">
@@ -427,51 +334,11 @@ export default function ModpackManagementPage() {
               animate="animate"
               className="rounded-xl border bg-card/40 p-4 space-y-3"
             >
-              <div className="flex items-start gap-3">
-                <div className="flex size-9 items-center justify-center rounded-lg bg-muted shrink-0">
-                  <FileArchive className="size-4.5 text-foreground" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <h2 className="text-sm font-semibold truncate">
-                    {installStatus.info.name}
-                  </h2>
-                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                    <Badge variant="secondary" className="text-[10px]">
-                      MC {installStatus.info.mc_version}
-                    </Badge>
-                    <Badge variant="secondary" className="text-[10px]">
-                      {loaderTypeLabel(installStatus.info.loader_type)}
-                      {installStatus.info.loader_version && ` ${installStatus.info.loader_version}`}
-                    </Badge>
-                    <Badge variant="outline" className="text-[10px]">
-                      {formatSize(installStatus.info.file_size)}
-                    </Badge>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground mt-2 break-all">
-                    {installStatus.info.source_file}
-                  </p>
-                </div>
-              </div>
-              <div className="flex gap-2 pt-1">
-                <Button
-                  size="sm"
-                  variant="default"
-                  className="gap-1.5"
-                  onClick={() => handleInstall(installStatus.info.source_file)}
-                >
-                  <Play className="size-3.5" />
-                  <span className="text-xs">下载并安装整合包</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="gap-1.5"
-                  onClick={() => handleCacheAndInstall(installStatus.info.source_file)}
-                >
-                  <HardDrive className="size-3.5" />
-                  <span className="text-xs">保存到缓存</span>
-                </Button>
-              </div>
+              <ParsedModpackDetails
+                installStatus={installStatus}
+                handleInstall={handleInstall}
+                handleCacheAndInstall={handleCacheAndInstall}
+              />
             </motion.div>
           )}
 
@@ -563,65 +430,16 @@ export default function ModpackManagementPage() {
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {groupedByMc[mcv].map((entry) => {
-                    const isSelected =
-                      selectedFromCache &&
-                      selectedFromCache.full_path === entry.full_path;
-                    return (
-                      <div
-                        key={entry.full_path}
-                        className={`rounded-xl border bg-card/40 p-3 transition-all hover:bg-accent/20 cursor-pointer ${
-                          isSelected
-                            ? "border-foreground/60 ring-1 ring-foreground/30"
-                            : ""
-                        }`}
-                        onClick={() => handlePickFromCache(entry)}
-                      >
-                        <div className="flex items-start gap-2.5">
-                          <div className="flex size-8 items-center justify-center rounded-lg bg-muted shrink-0">
-                            <FileArchive className="size-4 text-foreground" />
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <p className="text-xs font-semibold truncate">
-                              {entry.name}
-                            </p>
-                            <p className="text-[10px] text-muted-foreground truncate mt-0.5">
-                              {entry.file_name}
-                            </p>
-                            <div className="flex items-center gap-1 mt-1.5">
-                              <Badge variant="outline" className="text-[9px]">
-                                {formatLabel(entry.format)}
-                              </Badge>
-                              <span className="text-[10px] text-muted-foreground tabular-nums">
-                                {formatSize(entry.file_size)}
-                              </span>
-                            </div>
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="size-7 shrink-0 p-0"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleInstall(entry.full_path);
-                            }}
-                            title="安装此整合包"
-                          >
-                            <Play className="size-3.5" />
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="size-7 shrink-0 p-0 hover:text-red-500"
-                            onClick={(e) => handleDeleteCached(entry, e)}
-                            title="删除此缓存整合包"
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {groupedByMc[mcv].map((entry) => (
+                    <CachedModpackCard
+                      key={entry.full_path}
+                      entry={entry}
+                      selectedFromCache={selectedFromCache}
+                      handlePickFromCache={handlePickFromCache}
+                      handleInstall={handleInstall}
+                      handleDeleteCached={handleDeleteCached}
+                    />
+                  ))}
                 </div>
               </div>
             ))}
