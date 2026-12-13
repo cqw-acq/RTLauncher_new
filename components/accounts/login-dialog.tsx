@@ -7,26 +7,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAccountContext } from "@/components/accounts/account-provider";
-import { X, Globe, User, Loader2, Shield, Check, Copy, AlertCircle } from "lucide-react";
+import { X, Globe, User, Loader2, Shield, AlertCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { overlayFade, scaleIn, fadeSlideUp } from "@/lib/motion";
 import { cancelLittleSkinLogin } from "@/lib/auth";
 import type { ThirdPartyProfile, LittleSkinAccount, DeviceCodeInfo } from "@/lib/auth";
-
-type LoginTab = "microsoft" | "littleskin" | "third_party" | "offline";
-
-interface LoginDialogProps {
-  open: boolean;
-  onClose: () => void;
-  /** 外部传入的"强制登录 DeviceCode"（启动器自动检测账号失效时使用） */
-  forcedDeviceCode?: DeviceCodeInfo | null;
-  /** 当强制登录 DeviceCode 展示完成（登录成功/取消/关闭）后调用，清理外部状态 */
-  onForcedDeviceCodeConsumed?: () => void;
-  /** 是否为强制登录模式：不能关闭弹窗、不能切换 tab，必须完成微软登录才会消失 */
-  forcedMode?: boolean;
-  /** 强制登录的原因提示（显示在顶部警告条） */
-  forcedMessage?: string | null;
-}
+import type { LoginDialogProps, LoginTab } from "@/components/accounts/login-dialog-helpers";
+import { MicrosoftDeviceCodeView, MicrosoftLoginStart } from "@/components/accounts/login-dialog-microsoft";
+import { LittleSkinCredentialsForm, LittleSkinProfilePicker } from "@/components/accounts/login-dialog-littleskin";
 
 export function LoginDialog({
   open,
@@ -358,211 +346,44 @@ export function LoginDialog({
 
                     {/* 微软正版登录 */}
                     {tab === "microsoft" && !msDeviceCode && (
-                      forcedMode ? (
-                        // 🔴 强制登录模式下：没有 device_code 说明正在等待后端 msRequestDeviceCode 返回，
-                        // 或获取失败，直接显示 loading（或错误信息 + 文字说明），不让玩家点按钮。
-                        <div className="space-y-4">
-                          <p className="text-sm text-muted-foreground">
-                            正在为你准备微软账号授权验证码，请稍候…
-                          </p>
-                          {!loginError ? (
-                            <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
-                              <div className="flex items-center justify-center gap-2 text-amber-600 dark:text-amber-400">
-                                <Loader2 className="size-5 animate-spin" />
-                                <span className="text-sm font-medium">正在获取验证码…</span>
-                              </div>
-                              <p className="text-xs text-center text-muted-foreground">
-                                如果长时间无响应，请检查网络后重启启动器。
-                              </p>
-                            </div>
-                          ) : (
-                            <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 space-y-3">
-                              <p className="text-sm text-destructive">{loginError}</p>
-                              <p className="text-xs text-muted-foreground">
-                                此弹窗无法关闭，请确保网络连接正常后重启启动器重试。
-                              </p>
-                            </div>
-                          )}
-                        </div>
-                      ) : (
-                        // 正常（非强制）添加账户流程：显示"使用微软账户登录"按钮
-                        <div className="space-y-4">
-                          <p className="text-sm text-muted-foreground">
-                            使用微软账户进行正版登录，点击下方按钮获取验证码。
-                          </p>
-                          <Button
-                            className="w-full"
-                            onClick={handleMicrosoft}
-                            disabled={isLoading}
-                          >
-                            {isLoading ? (
-                              <>
-                                <Loader2 className="size-4 mr-2 animate-spin" />
-                                获取验证码中…
-                              </>
-                            ) : (
-                              "使用微软账户登录"
-                            )}
-                          </Button>
-                        </div>
-                      )
+                      <MicrosoftLoginStart
+                        forcedMode={forcedMode}
+                        loginError={loginError}
+                        isLoading={isLoading}
+                        handleMicrosoft={handleMicrosoft}
+                      />
                     )}
 
                     {/* 微软正版登录 - 显示验证码 */}
                     {tab === "microsoft" && msDeviceCode && (
-                      <div className="space-y-4">
-                        <p className="text-sm text-muted-foreground">
-                          请在浏览器中访问以下网址，并输入验证码完成授权：
-                        </p>
-                        <div className="rounded-lg border bg-muted/50 p-4 text-center space-y-3">
-                          <p className="text-xs text-muted-foreground">访问网址</p>
-                          <a
-                            href={msDeviceCode.verification_uri}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-sm font-medium text-primary underline underline-offset-4 hover:text-primary/80"
-                          >
-                            {msDeviceCode.verification_uri}
-                          </a>
-                          <p className="text-xs text-muted-foreground mt-3">输入验证码</p>
-                          <div className="flex items-center justify-center gap-2">
-                            <p className="text-2xl font-bold tracking-widest font-mono">
-                              {msDeviceCode.user_code}
-                            </p>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard.writeText(msDeviceCode.user_code).then(() => setCodeCopied(true));
-                              }}
-                              className="text-muted-foreground hover:text-foreground transition-colors"
-                              title="复制验证码"
-                            >
-                              {codeCopied ? <Check className="size-4 text-green-500" /> : <Copy className="size-4" />}
-                            </button>
-                          </div>
-                          {codeCopied && (
-                            <p className="text-xs text-green-500">已复制到剪贴板</p>
-                          )}
-                        </div>
-                        <div className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
-                          <Loader2 className="size-4 animate-spin" />
-                          等待授权完成…
-                        </div>
-                      </div>
+                      <MicrosoftDeviceCodeView
+                        msDeviceCode={msDeviceCode}
+                        codeCopied={codeCopied}
+                        setCodeCopied={setCodeCopied}
+                      />
                     )}
 
                     {/* LittleSkin 登录 - 账号密码输入（PCL2 风格，无需浏览器） */}
                     {tab === "littleskin" && !lsProfiles && (
-                      <div className="space-y-3">
-                        <p className="text-sm text-muted-foreground">
-                          使用 LittleSkin 账号密码直接登录，无需打开浏览器。
-                        </p>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="ls-username">邮箱 / 用户名</Label>
-                          <Input
-                            id="ls-username"
-                            placeholder="your@email.com"
-                            value={lsUsername}
-                            onChange={(e) => setLsUsername(e.target.value)}
-                            disabled={isLoading}
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="ls-password">密码</Label>
-                          <Input
-                            id="ls-password"
-                            type="password"
-                            placeholder="你的 LittleSkin 密码"
-                            value={lsPassword}
-                            onChange={(e) => setLsPassword(e.target.value)}
-                            disabled={isLoading}
-                          />
-                        </div>
-                        <Button
-                          className="w-full"
-                          onClick={handleLittleSkinCredentials}
-                          disabled={
-                            isLoading ||
-                            !lsUsername.trim() ||
-                            !lsPassword.trim()
-                          }
-                        >
-                          {isLoading ? (
-                            <>
-                              <Loader2 className="size-4 mr-2 animate-spin" />
-                              登录中…
-                            </>
-                          ) : (
-                            "使用 LittleSkin 账号登录"
-                          )}
-                        </Button>
-                        <div className="pt-2 border-t border-border">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="w-full text-xs text-muted-foreground hover:text-foreground"
-                            onClick={handleLittleSkin}
-                            disabled={isLoading}
-                          >
-                            改为使用 OAuth 浏览器登录
-                          </Button>
-                        </div>
-                        {lsOauthWaiting && (
-                          <div className="space-y-1.5 rounded-lg border border-border p-3">
-                            <p className="text-xs text-muted-foreground">
-                              请在浏览器中完成授权。
-                            </p>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="w-full"
-                              onClick={() => {
-                                void cancelLittleSkinLogin().catch(() => {});
-                              }}
-                            >
-                              取消登录
-                            </Button>
-                          </div>
-                        )}
-                      </div>
+                      <LittleSkinCredentialsForm
+                        lsUsername={lsUsername}
+                        setLsUsername={setLsUsername}
+                        lsPassword={lsPassword}
+                        setLsPassword={setLsPassword}
+                        isLoading={isLoading}
+                        lsOauthWaiting={lsOauthWaiting}
+                        handleLittleSkinCredentials={handleLittleSkinCredentials}
+                        handleLittleSkin={handleLittleSkin}
+                      />
                     )}
 
                     {/* LittleSkin 登录 - 选择玩家角色 */}
                     {tab === "littleskin" && lsProfiles && (
-                      <div className="space-y-3">
-                        <p className="text-sm text-muted-foreground">
-                          请选择要使用的玩家角色：
-                        </p>
-                        {lsProfiles.map((profile) => (
-                          <button
-                            key={profile.uuid}
-                            type="button"
-                            className="flex w-full items-center gap-3 rounded-xl p-3 text-left transition-colors hover:bg-accent"
-                            onClick={() =>
-                              handleSelectLittleSkinProfile(profile)
-                            }
-                          >
-                            <div className="size-8 rounded-full bg-primary/10 flex items-center justify-center">
-                              <User className="size-4" />
-                            </div>
-                            <div>
-                              <p className="text-sm font-medium">
-                                {profile.name}
-                              </p>
-                              <p className="text-xs text-muted-foreground font-mono">
-                                {profile.uuid}
-                              </p>
-                            </div>
-                          </button>
-                        ))}
-                        <Button
-                          variant="ghost"
-                          className="w-full"
-                          onClick={() => setLsProfiles(null)}
-                        >
-                          返回
-                        </Button>
-                      </div>
+                      <LittleSkinProfilePicker
+                        lsProfiles={lsProfiles}
+                        handleSelectLittleSkinProfile={handleSelectLittleSkinProfile}
+                        setLsProfiles={setLsProfiles}
+                      />
                     )}
 
                     {/* 第三方 Yggdrasil 登录 */}
