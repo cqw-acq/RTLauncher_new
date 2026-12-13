@@ -18,94 +18,25 @@ import {
   Maximize2,
   Download,
   Copy,
-  Search,
   Pencil,
   Square,
   Puzzle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/components/i18n/use-i18n";
-
-type ConsoleTab = "logs" | "analysis";
-
-const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug"] as const;
-type LogLevel = (typeof LOG_LEVELS)[number];
-
-const levelColors: Record<string, string> = {
-  fatal: "text-red-600 dark:text-red-400",
-  error: "text-destructive",
-  warn: "text-amber-500",
-  info: "text-muted-foreground",
-  debug: "text-sky-500",
-};
-
-const levelBgColors: Record<string, string> = {
-  fatal: "bg-red-500/10 border-red-500/30",
-  error: "bg-destructive/10 border-destructive/30",
-  warn: "bg-amber-500/10 border-amber-500/30",
-  info: "bg-muted/50 border-border/30",
-  debug: "bg-sky-500/10 border-sky-500/30",
-};
-
-const levelDotColors: Record<string, string> = {
-  fatal: "bg-red-500",
-  error: "bg-destructive",
-  warn: "bg-amber-500",
-  info: "bg-muted-foreground/60",
-  debug: "bg-sky-500",
-};
-
-function autoGuessLevel(message: string): LogLevel {
-  const lower = message.toLowerCase();
-  if (lower.includes("fatal") || lower.includes("overwriting existing")) return "fatal";
-  if (lower.includes("error") || lower.includes("exception") || lower.includes("stacktrace")) return "error";
-  if (lower.includes("warn") || lower.includes("warning")) return "warn";
-  if (lower.includes("debug") || lower.includes("trace")) return "debug";
-  return "info";
-}
-
-interface LogLine {
-  id: number;
-  timestamp: string;
-  level: LogLevel;
-  message: string;
-}
-
-function countLevels(logs: LogLine[]) {
-  const counts: Record<LogLevel, number> = { fatal: 0, error: 0, warn: 0, info: 0, debug: 0 };
-  for (const log of logs) {
-    counts[log.level]++;
-  }
-  return counts;
-}
-
-interface LogLevelButtonProps {
-  level: LogLevel;
-  count: number;
-  visible: boolean;
-  onToggle: () => void;
-  label: string;
-}
-
-function LogLevelButton({ level, count, visible, onToggle, label }: LogLevelButtonProps) {
-  return (
-    <Button
-      variant={visible ? "secondary" : "ghost"}
-      size="sm"
-      className={cn(
-        "h-6 text-[11px] px-2 gap-1 transition-all",
-        visible ? levelBgColors[level] : "opacity-50 hover:opacity-80"
-      )}
-      onClick={onToggle}
-    >
-      <span className={cn("size-1.5 rounded-full", levelDotColors[level])} />
-      <span className={cn("font-medium", levelColors[level])}>{label}</span>
-      {count > 0 && (
-        <span className="text-muted-foreground/70">{count}</span>
-      )}
-    </Button>
-  );
-}
+import {
+  autoGuessLevel,
+  countLevels,
+  levelColors,
+  type ConsoleTab,
+  type LogLevel,
+  type LogLine,
+} from "@/components/launch/launch-console-helpers";
+import {
+  LogDisplayOptions,
+  LogLevelFilterBar,
+  LogSelectionActions,
+} from "@/components/launch/launch-console-toolbar";
 
 interface LogViewerProps {
   logs: LogLine[];
@@ -417,49 +348,22 @@ export function LaunchConsole() {
         {activeTab === "logs" && (
           <div className="flex flex-col min-h-0">
             <div className="shrink-0 border-t border-border px-3 py-2 space-y-2">
-              <div className="flex items-center gap-1 flex-wrap">
-                {LOG_LEVELS.map((level) => (
-                  <LogLevelButton
-                    key={level}
-                    level={level}
-                    count={levelCounts[level]}
-                    visible={visibleLevels[level]}
-                    onToggle={() => toggleLevel(level)}
-                    label={t(`launch.log.level.${level}` as any)}
-                  />
-                ))}
-              </div>
+              <LogLevelFilterBar
+                levelCounts={levelCounts}
+                visibleLevels={visibleLevels}
+                toggleLevel={toggleLevel}
+                t={t}
+              />
 
-              <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoScroll}
-                    onChange={(e) => setAutoScroll(e.target.checked)}
-                    className="size-3 accent-primary"
-                  />
-                  {t("launch.log.autoScroll")}
-                </label>
-                <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={wrapText}
-                    onChange={(e) => setWrapText(e.target.checked)}
-                    className="size-3 accent-primary"
-                  />
-                  {t("launch.log.wrapText")}
-                </label>
-                <div className="flex-1 relative">
-                  <Search className="absolute left-2 top-1/2 -translate-y-1/2 size-3 text-muted-foreground" />
-                  <input
-                    type="text"
-                    value={searchText}
-                    onChange={(e) => setSearchText(e.target.value)}
-                    placeholder={t("launch.log.search")}
-                    className="w-full h-6 pl-7 pr-2 text-xs rounded bg-muted/50 border border-border focus:outline-none focus:ring-1 focus:ring-primary/30"
-                  />
-                </div>
-              </div>
+              <LogDisplayOptions
+                autoScroll={autoScroll}
+                setAutoScroll={setAutoScroll}
+                wrapText={wrapText}
+                setWrapText={setWrapText}
+                searchText={searchText}
+                setSearchText={setSearchText}
+                t={t}
+              />
 
               {selectedIds.size > 0 && (
                 <motion.div
@@ -468,24 +372,12 @@ export function LaunchConsole() {
                   exit={{ opacity: 0, height: 0 }}
                   className="flex items-center gap-2 text-xs text-primary"
                 >
-                  <span>{t("launch.log.selected", { count: selectedIds.size })}</span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-5 text-[10px] px-2"
-                    onClick={handleCopySelected}
-                  >
-                    <Copy className="size-3 mr-1" />
-                    {t("launch.log.copySelected")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-5 text-[10px] px-2"
-                    onClick={() => setSelectedIds(new Set())}
-                  >
-                    {t("launch.log.deselectAll")}
-                  </Button>
+                  <LogSelectionActions
+                    selectedIds={selectedIds}
+                    handleCopySelected={handleCopySelected}
+                    setSelectedIds={setSelectedIds}
+                    t={t}
+                  />
                 </motion.div>
               )}
             </div>
@@ -609,72 +501,33 @@ export function LaunchConsole() {
           {activeTab === "logs" && (
             <>
               <div className="shrink-0 border-t border-border px-4 py-2 space-y-2">
-                <div className="flex items-center gap-1 flex-wrap">
-                  {LOG_LEVELS.map((level) => (
-                    <LogLevelButton
-                      key={level}
-                      level={level}
-                      count={levelCounts[level]}
-                      visible={visibleLevels[level]}
-                      onToggle={() => toggleLevel(level)}
-                      label={t(`launch.log.level.${level}` as any)}
-                    />
-                  ))}
-                </div>
-                <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={autoScroll}
-                      onChange={(e) => setAutoScroll(e.target.checked)}
-                      className="size-3 accent-primary"
-                    />
-                    {t("launch.log.autoScroll")}
-                  </label>
-                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={wrapText}
-                      onChange={(e) => setWrapText(e.target.checked)}
-                      className="size-3 accent-primary"
-                    />
-                    {t("launch.log.wrapText")}
-                  </label>
-                  <div className="flex-1 relative">
-                    <Search className="absolute left-2 top-1/2 -translate-y-1/2 size-3 text-muted-foreground" />
-                    <input
-                      type="text"
-                      value={searchText}
-                      onChange={(e) => setSearchText(e.target.value)}
-                      placeholder={t("launch.log.search")}
-                      className="w-full h-6 pl-7 pr-2 text-xs rounded bg-muted/50 border border-border focus:outline-none focus:ring-1 focus:ring-primary/30"
-                    />
-                  </div>
-                </div>
+                <LogLevelFilterBar
+                  levelCounts={levelCounts}
+                  visibleLevels={visibleLevels}
+                  toggleLevel={toggleLevel}
+                  t={t}
+                />
+                <LogDisplayOptions
+                  autoScroll={autoScroll}
+                  setAutoScroll={setAutoScroll}
+                  wrapText={wrapText}
+                  setWrapText={setWrapText}
+                  searchText={searchText}
+                  setSearchText={setSearchText}
+                  t={t}
+                />
                 {selectedIds.size > 0 && (
                   <motion.div
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: "auto" }}
                     className="flex items-center gap-2 text-xs text-primary"
                   >
-                    <span>{t("launch.log.selected", { count: selectedIds.size })}</span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-5 text-[10px] px-2"
-                      onClick={handleCopySelected}
-                    >
-                      <Copy className="size-3 mr-1" />
-                      {t("launch.log.copySelected")}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-5 text-[10px] px-2"
-                      onClick={() => setSelectedIds(new Set())}
-                    >
-                      {t("launch.log.deselectAll")}
-                    </Button>
+                    <LogSelectionActions
+                      selectedIds={selectedIds}
+                      handleCopySelected={handleCopySelected}
+                      setSelectedIds={setSelectedIds}
+                      t={t}
+                    />
                   </motion.div>
                 )}
               </div>
