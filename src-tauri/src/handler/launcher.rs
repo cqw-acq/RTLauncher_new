@@ -22,12 +22,15 @@ pub use process::kill_game_process;
 pub struct GameDirectoryResolution {
     /// 实际会作为 `--gameDir` 的目录（统一用 `/` 分隔）
     pub dir: String,
-    /// isolated / shared / unknown
+    /// isolated / shared / confirm / unknown
     pub isolation: String,
     /// 版本文件夹名（写隔离标记时用）
     pub name: String,
     /// 需要向用户确认一次
     pub needs_confirm: bool,
+    /// 为什么需要确认：custom（外部启动器指定了别的目录）/ content（目录里有内容）；
+    /// 不需要确认时为空
+    pub confirm_reason: String,
 }
 
 /// 返回当前配置下实际会使用的游戏目录（供设置页和启动前确认使用）
@@ -55,19 +58,27 @@ pub fn resolve_game_directory_cmd(
         | arguments::IsolationState::Unknown => PathBuf::from(minecraft_path),
     };
 
+    // 是否需要确认、以及原因：自定义目录和“目录里有内容”要跟用户讲的话不一样
+    let (needs_confirm, confirm_reason) = match state {
+        // 自定义目录：HMCL 指定的目录既不是 versions/<name> 也不是根目录
+        arguments::IsolationState::NeedsConfirm => (true, "custom"),
+        arguments::IsolationState::Unknown => {
+            if arguments::instance_dir_has_content(&version_dir) {
+                (true, "content")
+            } else {
+                (false, "")
+            }
+        }
+        _ => (false, ""),
+    };
+
     GameDirectoryResolution {
         // 统一分隔符，避免前端用 / 拼出来的路径和 Windows 的 \ 对不上
         dir: dir.to_string_lossy().replace('\\', "/"),
         isolation: state.as_str().to_string(),
         name,
-        needs_confirm: match state {
-            // 自定义目录：存档不在版本目录里，必须问
-            arguments::IsolationState::NeedsConfirm => true,
-            arguments::IsolationState::Unknown => {
-                arguments::instance_dir_has_content(&version_dir)
-            }
-            _ => false,
-        },
+        needs_confirm,
+        confirm_reason: confirm_reason.to_string(),
     }
 }
 

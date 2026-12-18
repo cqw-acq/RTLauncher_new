@@ -15,11 +15,13 @@ export type IsolationChoice = "isolated" | "shared" | "cancel";
 interface Props {
   open: boolean;
   instanceName: string;
+  /** custom = 外部启动器把这个版本指到了别的目录，两个选项都用不到那个目录 */
+  reason: "custom" | "content";
   onChoose: (choice: IsolationChoice) => void;
 }
 
 /** 版本隔离首次确认弹窗 */
-export function IsolationConfirmDialog({ open, instanceName, onChoose }: Props) {
+export function IsolationConfirmDialog({ open, instanceName, reason, onChoose }: Props) {
   const { t } = useI18n();
 
   return (
@@ -36,7 +38,12 @@ export function IsolationConfirmDialog({ open, instanceName, onChoose }: Props) 
         </DialogHeader>
         <div className="space-y-4 px-5 py-4">
           <p className="text-sm whitespace-pre-line text-muted-foreground">
-            {t("launch.provider.isolationConfirmMessage", { instance: instanceName })}
+            {t(
+              reason === "custom"
+                ? "launch.provider.isolationConfirmCustomMessage"
+                : "launch.provider.isolationConfirmMessage",
+              { instance: instanceName }
+            )}
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={() => onChoose("cancel")}>

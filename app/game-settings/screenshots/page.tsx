@@ -27,9 +27,10 @@ export default function GameSettingsScreenshots() {
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
 
   const screenshotsDir = instanceDir ? `${instanceDir}/screenshots` : undefined;
-  // 异步操作完成后用来确认目录没被切走 (PR #106 CodeRabbit)
-  const screenshotsDirRef = useRef(screenshotsDir);
-  screenshotsDirRef.current = screenshotsDir;
+  // 所有列表请求共用一个自增序号：请求开始时 +1，完成时比对，
+  // 对不上的就丢弃（目录切来切去、上传刷新和普通列表乱序都能挡住）
+  // (PR #106 CodeRabbit)
+  const listGenerationRef = useRef(0);
 
   useEffect(() => {
     // 目录还在解析时清空并保持加载态：换了隔离方式后不能继续显示上一个目录的截图
@@ -48,7 +49,8 @@ export default function GameSettingsScreenshots() {
       return () => window.clearTimeout(timer);
     }
 
-    let stale = false;
+    // 这次请求的序号；目录再变化或又有新请求时它会失效
+    const generation = ++listGenerationRef.current;
     const loadScreenshots = async () => {
       try {
         setLoading(true);
@@ -58,7 +60,7 @@ export default function GameSettingsScreenshots() {
           "vm_list_dir", 
           { dirPath: screenshotsDir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
         );
-        if (stale) return;
+        if (generation !== listGenerationRef.current) return;
 
         const imageFiles = files
           .filter(f => !f.is_dir)
@@ -66,17 +68,13 @@ export default function GameSettingsScreenshots() {
         
         setScreenshots(imageFiles);
       } catch (err) {
-        if (!stale) setError(String(err));
+        if (generation === listGenerationRef.current) setError(String(err));
       } finally {
-        if (!stale) setLoading(false);
+        if (generation === listGenerationRef.current) setLoading(false);
       }
     };
 
     loadScreenshots();
-    // 目录切换或卸载后，旧请求的结果直接丢弃
-    return () => {
-      stale = true;
-    };
   }, [configLoaded, instanceDirResolved, screenshotsDir]);
 
   const getImageBase64 = async (path: string): Promise<string> => {
@@ -126,12 +124,13 @@ export default function GameSettingsScreenshots() {
         });
       }
       
-      // 刷新截图列表；目录在上传期间被切走就丢弃这次结果
+      // 刷新截图列表；和普通列表共用同一个序号，后开始的赢
+      const generation = ++listGenerationRef.current;
       const refreshedFiles = await invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
         "vm_list_dir", 
         { dirPath: screenshotsDir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
       );
-      if (screenshotsDirRef.current !== screenshotsDir) {
+      if (generation !== listGenerationRef.current) {
         document.body.removeChild(input);
         return;
       }

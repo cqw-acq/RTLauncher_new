@@ -190,6 +190,7 @@
       "launchFailed": "启动失败",
       "isolationConfirmTitle": "版本隔离确认",
       "isolationConfirmMessage": "版本「{instance}」的目录里有存档或设置，但启动器没有记录它是否开启版本隔离。\n\n按“版本隔离”启动：游戏读这个版本自己的目录；\n按“根目录”启动：游戏读 .minecraft 根目录（和以前一样，世界列表不会变空）。",
+      "isolationConfirmCustomMessage": "版本「{instance}」在 HMCL 里被指到了一个自定义游戏目录，启动器不知道那个目录在哪。\n\n下面两个选项都不会使用那个自定义目录：\n按“版本隔离”启动：游戏读 versions/{instance}；\n按“根目录”启动：游戏读 .minecraft 根目录。\n\n如果存档在自定义目录里，请先在实例设置里改回来，或取消这次启动。",
       "isolationUseIsolated": "版本隔离",
       "isolationUseRoot": "根目录",
       "isolationCancel": "取消启动",

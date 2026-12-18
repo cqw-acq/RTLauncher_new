@@ -120,21 +120,27 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
   const logIdRef = useRef(0);
   const gameFullyStartedRef = useRef(false);
   const isolationPromptRef = useRef<((choice: IsolationChoice) => void) | null>(null);
-  const [isolationPrompt, setIsolationPrompt] = useState<string | null>(null);
+  const [isolationPrompt, setIsolationPrompt] = useState<{
+    name: string;
+    reason: "custom" | "content";
+  } | null>(null);
   // preflight 期间的取消请求，launchGame 在拉起游戏前要检查
   const cancelRequestedRef = useRef(false);
 
   /** 弹窗等待用户选隔离方式，取消时返回 "cancel"；已有待答弹窗时返回 null 表示拒绝这次启动 */
-  const askIsolation = useCallback((instanceName: string) => {
-    if (isolationPromptRef.current) {
-      // 上一次启动还在等用户选，不能把它的 resolver 顶掉
-      return null;
-    }
-    setIsolationPrompt(instanceName);
-    return new Promise<IsolationChoice>((resolve) => {
-      isolationPromptRef.current = resolve;
-    });
-  }, []);
+  const askIsolation = useCallback(
+    (instanceName: string, reason: "custom" | "content") => {
+      if (isolationPromptRef.current) {
+        // 上一次启动还在等用户选，不能把它的 resolver 顶掉
+        return null;
+      }
+      setIsolationPrompt({ name: instanceName, reason });
+      return new Promise<IsolationChoice>((resolve) => {
+        isolationPromptRef.current = resolve;
+      });
+    },
+    []
+  );
 
   const handleIsolationChoice = useCallback((choice: IsolationChoice) => {
     setIsolationPrompt(null);
@@ -415,6 +421,13 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      // 上一次启动还停在隔离确认上：先拒掉，不要动共享状态，
+      // 否则会把它的「取消」按钮变回「启动」按钮 (PR #106 CodeRabbit)
+      if (isolationPromptRef.current) {
+        addLog("warn", t("launch.provider.isolationPromptBusy"));
+        return;
+      }
+
       setErrorMessage(null);
       setProgress(null);
       log4jParser.reset(); // 重置日志解析器
@@ -463,10 +476,12 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
           }
         );
         if (resolution.needsConfirm) {
-          const choice = await askIsolation(resolution.name);
+          const choice = await askIsolation(
+            resolution.name,
+            resolution.confirmReason === "custom" ? "custom" : "content"
+          );
           if (choice === null) {
-            // 上一次启动还在等用户选隔离方式，这次直接放弃，别把它的 resolver 顶掉
-            setStatus("idle");
+            // 开头已经拦过，这里是兜底：不改共享状态
             addLog("warn", t("launch.provider.isolationPromptBusy"));
             return;
           }
@@ -618,7 +633,8 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       {children}
       <IsolationConfirmDialog
         open={isolationPrompt !== null}
-        instanceName={isolationPrompt ?? ""}
+        instanceName={isolationPrompt?.name ?? ""}
+        reason={isolationPrompt?.reason ?? "content"}
         onChoose={handleIsolationChoice}
       />
     </LaunchContext.Provider>

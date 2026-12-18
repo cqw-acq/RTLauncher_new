@@ -39,6 +39,8 @@ export interface GameDirectoryResolution {
   isolation: "isolated" | "shared" | "confirm" | "unknown";
   name: string;
   needsConfirm: boolean;
+  /** 需要确认的原因：custom = 外部启动器指定了别的目录；content = 目录里有内容 */
+  confirmReason: "" | "custom" | "content";
 }
 
 type Resolution = GameDirectoryResolution & { key: string };
