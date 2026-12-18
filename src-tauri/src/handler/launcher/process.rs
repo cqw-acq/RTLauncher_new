@@ -294,7 +294,7 @@ fn ensure_owner_executable(path: &std::path::Path) -> Result<(), String> {
 pub fn run_command(
     args: Vec<String>,
     javaPath: PathBuf,
-    MCPath: PathBuf,
+    game_dir: PathBuf,
     app_handle: tauri::AppHandle,
     launch_generation: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -320,9 +320,9 @@ pub fn run_command(
     }
 
     // 确保工作目录存在
-    if !MCPath.exists() {
-        std::fs::create_dir_all(&MCPath)
-            .map_err(|e| format!("无法创建游戏目录 {}: {}", MCPath.display(), e))?;
+    if !game_dir.exists() {
+        std::fs::create_dir_all(&game_dir)
+            .map_err(|e| format!("无法创建游戏目录 {}: {}", game_dir.display(), e))?;
     }
 
     let mut command = if cfg!(any(
@@ -335,9 +335,9 @@ pub fn run_command(
         return Err("不支持的操作系统".to_string().into());
     };
 
-    // 设置工作目录为 minecraft_path（共享资源目录）
-    // 游戏的实际运行目录通过 --game-dir 参数传递
-    command.current_dir(&MCPath);
+    // 工作目录就是实际游戏目录：log4j 会把日志写到 cwd/logs，
+    // 诊断功能按 instanceDir/logs 读取，两者必须一致 (PR #106 cqw-acq 已有问题 1)
+    command.current_dir(&game_dir);
     command.args(&args);
     // 捕获标准输出和错误输出以便转发日志到前端
     command.stdout(Stdio::piped());

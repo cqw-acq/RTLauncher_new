@@ -11,6 +11,12 @@ import React, {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAccountContext } from "@/components/accounts/account-provider";
+import type { GameDirectoryResolution } from "@/hooks/use-instance-path";
+import { notifyIsolationChanged } from "@/hooks/instance-path-events";
+import {
+  IsolationConfirmDialog,
+  type IsolationChoice,
+} from "@/components/launch/isolation-confirm-dialog";
 import { isTauriRuntime } from "@/lib/tauri-runtime";
 import { log4jParser } from "@/components/launch/log4j-progress-parser";
 import { useI18n } from "@/components/i18n/use-i18n";
@@ -113,6 +119,35 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
   const [lastExitCode, setLastExitCode] = useState<number | null>(null);
   const logIdRef = useRef(0);
   const gameFullyStartedRef = useRef(false);
+  const isolationPromptRef = useRef<((choice: IsolationChoice) => void) | null>(null);
+  const [isolationPrompt, setIsolationPrompt] = useState<{
+    name: string;
+    reason: "custom" | "content";
+  } | null>(null);
+  // 每次启动一个递增编号：取消或新启动都会让它失效，后续步骤核对编号
+  // (PR #106 cqw-acq nit)
+  const launchSeqRef = useRef(0);
+
+  /** 弹窗等待用户选隔离方式，取消时返回 "cancel"；已有待答弹窗时返回 null 表示拒绝这次启动 */
+  const askIsolation = useCallback(
+    (instanceName: string, reason: "custom" | "content") => {
+      if (isolationPromptRef.current) {
+        // 上一次启动还在等用户选，不能把它的 resolver 顶掉
+        return null;
+      }
+      setIsolationPrompt({ name: instanceName, reason });
+      return new Promise<IsolationChoice>((resolve) => {
+        isolationPromptRef.current = resolve;
+      });
+    },
+    []
+  );
+
+  const handleIsolationChoice = useCallback((choice: IsolationChoice) => {
+    setIsolationPrompt(null);
+    isolationPromptRef.current?.(choice);
+    isolationPromptRef.current = null;
+  }, []);
 
 
   // 本地配置先恢复，使首屏不必等待原生 I/O；原生路径查询完成后再无缝合并。
@@ -322,6 +357,16 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       if (status !== "preparing" && status !== "launching" && status !== "running") {
         return;
       }
+      // preflight（解析目录、隔离确认）里进程还没登记，kill_game_process 拦不住；
+      // 作废当前这次启动，并把等待中的确认框按取消关掉 (PR #106 CodeRabbit)
+      const wasPreflight = status === "preparing" || status === "launching";
+      launchSeqRef.current += 1;
+      if (isolationPromptRef.current) {
+        const resolve = isolationPromptRef.current;
+        isolationPromptRef.current = null;
+        setIsolationPrompt(null);
+        resolve("cancel");
+      }
       try {
         const result = await invoke<string>("kill_game_process");
         const now = Date.now();
@@ -340,10 +385,26 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         setLaunchEndedAt(now);
         setLastExitCode(0);
       } catch (e) {
-        setErrorMessage(e instanceof Error ? e.message : String(e));
+        const msg = e instanceof Error ? e.message : String(e);
+        const failedAt = Date.now();
+        setLogs((prev) => [
+          ...prev,
+          {
+            id: ++logIdRef.current,
+            timestamp: new Date(failedAt).toLocaleTimeString(),
+            level: "warn",
+            message: msg,
+          },
+        ]);
+        // preflight 期间进程还没登记，kill 失败是取消的正常路径，不弹错误框；
+        // 已经在跑的游戏停不下来时还是要显示错误
+        if (!wasPreflight) {
+          setErrorMessage(msg);
+        }
         // 即使失败也要重置状态
         setStatus("idle");
         setProgress(null);
+        setLaunchEndedAt(failedAt);
       }
     },
     [status]
@@ -370,6 +431,16 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         setErrorMessage(t("launch.provider.selectAPlayerAccountFirst"));
         return;
       }
+
+      // 上一次启动还停在隔离确认上：先拒掉，不要动共享状态，
+      // 否则会把它的「取消」按钮变回「启动」按钮 (PR #106 CodeRabbit)
+      if (isolationPromptRef.current) {
+        addLog("warn", t("launch.provider.isolationPromptBusy"));
+        return;
+      }
+
+      const launchSeq = ++launchSeqRef.current;
+      const isStale = () => launchSeqRef.current !== launchSeq;
 
       setErrorMessage(null);
       setProgress(null);
@@ -405,6 +476,72 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         const accountYggdrasilApi = isYggdrasilAccount
           ? selectedProfile.yggdrasilUrl || merged.yggdrasilApi || ""
           : "";
+
+        // 首次启动判定为“未知隔离”时先问一次再定 gameDir：
+        // 猜错会让玩家看到存档、设置“全没了” (PR #106 cqw-acq important 1)
+        const resolution = await invoke<GameDirectoryResolution>(
+          "resolve_game_directory_cmd",
+          {
+            minecraftPath: merged.minecraftPath,
+            versionName: merged.versionName || "",
+            loadType: merged.loadType || "0",
+            loadName: merged.loadName || "",
+          }
+        );
+        // 解析期间被取消：不要再弹确认框
+        if (isStale()) {
+          addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+          return;
+        }
+        if (resolution.needsConfirm) {
+          const choice = await askIsolation(
+            resolution.name,
+            resolution.confirmReason === "custom" ? "custom" : "content"
+          );
+          if (isStale()) {
+            addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+            return;
+          }
+          if (choice === null) {
+            // 开头已经拦过，这里是兜底：不改共享状态
+            addLog("warn", t("launch.provider.isolationPromptBusy"));
+            return;
+          }
+          if (choice === "cancel") {
+            // 不写标记，也不启动；下次还会再问
+            setStatus("idle");
+            addLog("info", t("launch.provider.isolationCancelled"));
+            return;
+          }
+          const useIsolation = choice === "isolated";
+          await invoke("set_instance_isolation_cmd", {
+            minecraftPath: merged.minecraftPath,
+            name: resolution.name,
+            isolated: useIsolation,
+          });
+          if (isStale()) {
+            addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+            return;
+          }
+          // 通知已挂载的页面重新解析目录，否则截图／世界页会继续读旧目录
+          notifyIsolationChanged();
+          addLog(
+            "info",
+            t(
+              useIsolation
+                ? "launch.provider.isolationSetIsolated"
+                : "launch.provider.isolationSetShared",
+              { instance: resolution.name }
+            )
+          );
+        }
+
+        // preflight 里用户可能已经取消；此时进程还没登记，取消标记要自己看
+        // (PR #106 CodeRabbit)
+        if (isStale()) {
+          addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+          return;
+        }
 
         const result = await invoke<string>("launch_game", {
           minecraftPath: merged.minecraftPath,
@@ -443,7 +580,7 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         addLog("error", `${t("launch.provider.launchFailed")}: ${msg}`);
       }
     },
-    [config, selectedProfile, addLog, t]
+    [config, selectedProfile, addLog, t, askIsolation]
   );
 
   const generateReport = useCallback<() => LaunchAnalysisReport>(
@@ -484,6 +621,8 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       return await invoke<string>("export_launch_report", {
         minecraftPath: config.minecraftPath,
         versionName: config.versionName,
+        loadType: config.loadType || "0",
+        loadName: config.loadName || "",
         launchParameters: lastCommandArgs ?? "",
         accountType: selectedProfile?.authType ?? "offline",
         reportJson,
@@ -518,6 +657,12 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
+      <IsolationConfirmDialog
+        open={isolationPrompt !== null}
+        instanceName={isolationPrompt?.name ?? ""}
+        reason={isolationPrompt?.reason ?? "content"}
+        onChoose={handleIsolationChoice}
+      />
     </LaunchContext.Provider>
   );
 }

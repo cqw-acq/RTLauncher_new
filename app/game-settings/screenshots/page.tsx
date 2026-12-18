@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Camera, Copy, Check, X, Plus } from "lucide-react";
 import { useLaunchContext } from "@/components/launch/launch-provider";
+import { useInstancePath } from "@/hooks/use-instance-path";
 import { Button } from "@/components/ui/button";
 import { invoke } from "@tauri-apps/api/core";
 import { blobToBase64 } from "@/lib/file-utils";
@@ -15,48 +16,64 @@ interface ScreenshotFile {
 
 export default function GameSettingsScreenshots() {
   const { config, configLoaded } = useLaunchContext();
-  const [screenshots, setScreenshots] = useState<ScreenshotFile[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // 用和启动一致的目录判定：隔离实例读 versions/<name>，非隔离读 .minecraft 根目录
+  // (PR #106 cqw-acq 已有问题 3)
+  const { instanceDir, resolved: instanceDirResolved, resolveError } = useInstancePath();
+  // 列表带上它所属的目录：只认当前目录的结果，切目录时旧结果自动失效
+  // (PR #106 CodeRabbit)
+  const [list, setList] = useState<
+    { dir: string; files: ScreenshotFile[] } | { dir: string; error: string } | null
+  >(null);
   const [selectedImage, setSelectedImage] = useState<{ path: string; base64: string; name: string } | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [imageCache, setImageCache] = useState<Record<string, string>>({});
 
-  const effectiveVersionDirName = config.loadName || config.versionName;
-  const screenshotsDir = config.minecraftPath && effectiveVersionDirName
-    ? `${config.minecraftPath}/versions/${effectiveVersionDirName}/screenshots`
-    : undefined;
+  const screenshotsDir = instanceDir ? `${instanceDir}/screenshots` : undefined;
+  // 所有列表请求共用一个自增序号：请求开始时 +1，完成时比对，
+  // 对不上的就丢弃（目录切来切去、上传刷新和普通列表乱序都能挡住）
+  // (PR #106 CodeRabbit)
+  const listGenerationRef = useRef(0);
+  const screenshotsDirRef = useRef(screenshotsDir);
+  useEffect(() => {
+    screenshotsDirRef.current = screenshotsDir;
+  }, [screenshotsDir]);
+
+  const currentList =
+    list && screenshotsDir && list.dir === screenshotsDir ? list : null;
+  const screenshots = currentList && "files" in currentList ? currentList.files : [];
+  const error = currentList && "error" in currentList ? currentList.error : null;
+  const loading =
+    !configLoaded || !instanceDirResolved || (!!screenshotsDir && !currentList);
 
   useEffect(() => {
-    if (!configLoaded || !screenshotsDir) {
-      const timer = window.setTimeout(() => setLoading(false), 0);
-      return () => window.clearTimeout(timer);
+    // 目录还在解析时作废进行中的请求：换了隔离方式后不能继续显示上一个目录的截图
+    // (PR #106 CodeRabbit)
+    if (!configLoaded || !instanceDirResolved || !screenshotsDir) {
+      listGenerationRef.current += 1;
+      return;
     }
 
-    const loadScreenshots = async () => {
-      try {
-        setLoading(true);
-        setError(null);
-        
-        const files = await invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
-          "vm_list_dir", 
-          { dirPath: screenshotsDir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
-        );
-        
+    const dir = screenshotsDir;
+    // 这次请求的序号；目录再变化或又有新请求时它会失效
+    const generation = ++listGenerationRef.current;
+    invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
+      "vm_list_dir",
+      { dirPath: dir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
+    )
+      .then((files) => {
+        if (generation !== listGenerationRef.current) return;
+
         const imageFiles = files
           .filter(f => !f.is_dir)
           .sort((a, b) => b.name.localeCompare(a.name));
-        
-        setScreenshots(imageFiles);
-      } catch (err) {
-        setError(String(err));
-      } finally {
-        setLoading(false);
-      }
-    };
 
-    loadScreenshots();
-  }, [configLoaded, screenshotsDir]);
+        setList({ dir, files: imageFiles });
+      })
+      .catch((err) => {
+        if (generation !== listGenerationRef.current) return;
+        setList({ dir, error: String(err) });
+      });
+  }, [configLoaded, instanceDirResolved, screenshotsDir]);
 
   const getImageBase64 = async (path: string): Promise<string> => {
     if (imageCache[path]) return imageCache[path];
@@ -79,7 +96,8 @@ export default function GameSettingsScreenshots() {
   };
 
   const handleUploadFiles = async () => {
-    if (!screenshotsDir) return;
+    const dir = screenshotsDir;
+    if (!dir) return;
     
     const input = document.createElement('input');
     input.type = 'file';
@@ -96,29 +114,40 @@ export default function GameSettingsScreenshots() {
         return;
       }
 
-      for (const file of Array.from(files)) {
-        const base64 = await blobToBase64(file);
-        await invoke("vm_write_file_base64", {
-          dirPath: screenshotsDir,
-          fileName: file.name,
-          contentBase64: base64,
-        });
+      try {
+        for (const file of Array.from(files)) {
+          const base64 = await blobToBase64(file);
+          await invoke("vm_write_file_base64", {
+            dirPath: dir,
+            fileName: file.name,
+            contentBase64: base64,
+          });
+        }
+
+        // 上传期间目录变了：不要刷新旧目录，也不作废新目录的列表
+        if (screenshotsDirRef.current !== dir) return;
+
+        // 刷新截图列表；和普通列表共用同一个序号，后开始的赢
+        const generation = ++listGenerationRef.current;
+        const refreshedFiles = await invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
+          "vm_list_dir", 
+          { dirPath: dir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
+        );
+        if (generation !== listGenerationRef.current) return;
+
+        const imageFiles = refreshedFiles
+          .filter(f => !f.is_dir)
+          .sort((a, b) => b.name.localeCompare(a.name));
+
+        setList({ dir, files: imageFiles });
+        setImageCache({});
+      } catch (err) {
+        if (screenshotsDirRef.current === dir) {
+          setList({ dir, error: String(err) });
+        }
+      } finally {
+        document.body.removeChild(input);
       }
-      
-      // 刷新截图列表
-      const refreshedFiles = await invoke<Array<{ name: string; path: string; size: number; is_dir: boolean }>>(
-        "vm_list_dir", 
-        { dirPath: screenshotsDir, extensionsFilter: ["png", "jpg", "jpeg", "gif", "bmp"] }
-      );
-      
-      const imageFiles = refreshedFiles
-        .filter(f => !f.is_dir)
-        .sort((a, b) => b.name.localeCompare(a.name));
-      
-      setScreenshots(imageFiles);
-      setImageCache({});
-      
-      document.body.removeChild(input);
     });
     
     input.click();
@@ -170,10 +199,10 @@ export default function GameSettingsScreenshots() {
           <div className="flex h-full items-center justify-center">
             <div className="size-8 border-2 border-border border-t-foreground rounded-full animate-spin" />
           </div>
-        ) : error ? (
+        ) : error || resolveError ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
             <p className="text-sm font-medium">加载截图失败</p>
-            <p className="text-xs text-muted-foreground">{error}</p>
+            <p className="text-xs text-muted-foreground">{error ?? resolveError}</p>
           </div>
         ) : screenshots.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center">

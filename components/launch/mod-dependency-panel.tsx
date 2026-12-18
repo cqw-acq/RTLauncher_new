@@ -83,13 +83,14 @@ function is_platform_dep(mod_id: string): boolean {
 }
 
 export function ModDependencyPanel() {
-  const { instanceDir, selectedInstance, loading } = useInstancePath();
+  const { instanceDir, resolved, selectedInstance, loading } = useInstancePath();
   // Keyed by directory: analysis, reports, download results and progress belong
   // to one instance, and responses that arrive after a switch are dropped.
   return (
     <InstanceDependencyPanel
       key={instanceDir ?? ""}
       instanceDir={instanceDir}
+      resolved={resolved}
       selectedInstance={selectedInstance}
       loading={loading}
     />
@@ -98,9 +99,10 @@ export function ModDependencyPanel() {
 
 function InstanceDependencyPanel({
   instanceDir,
+  resolved: instanceDirResolved,
   selectedInstance,
   loading: instanceLoading,
-}: Pick<InstancePathInfo, "instanceDir" | "selectedInstance" | "loading">) {
+}: Pick<InstancePathInfo, "instanceDir" | "resolved" | "selectedInstance" | "loading">) {
   const { t } = useI18n();
   const { config, logs } = useLaunchContext();
 
@@ -153,11 +155,12 @@ function InstanceDependencyPanel({
   }, [instanceDir]);
 
   useEffect(() => {
-    if (!instanceLoading && instanceDir) {
+    // 等目录解析完成再分析，否则会拿到 undefined 或旧路径
+    if (!instanceLoading && instanceDirResolved && instanceDir) {
       runAnalysis(false);
       refreshLoaderReport();
     }
-  }, [instanceLoading, instanceDir, runAnalysis, refreshLoaderReport]);
+  }, [instanceLoading, instanceDirResolved, instanceDir, runAnalysis, refreshLoaderReport]);
 
   const totalIssues =
     (analysis?.missing_dependencies.length || 0) +
