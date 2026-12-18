@@ -798,7 +798,10 @@ fn read_rtl_isolation(version_dir: &Path) -> Option<IsolationState> {
 
 /// 读取 PCL2 的 ini：`键:值`，第一个 `:` 拆分，没有段名（ModBase.vb 的 IniGetContent）
 fn read_pcl2_ini(path: &Path, wanted: &str) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    // 老版本可能留下 BOM 或 GB18030，宽松解码，不要整个读失败
+    let content = String::from_utf8_lossy(&bytes);
+    let content = content.trim_start_matches('\u{feff}');
     for line in content.lines() {
         let Some(idx) = line.find(':') else { continue };
         if line[..idx].trim().eq_ignore_ascii_case(wanted) {
@@ -3138,6 +3141,26 @@ mod isolation_tests {
         )
         .unwrap();
         assert_eq!(resolve(&root, "1.20.1", "0", ""), root.path());
+    }
+
+    #[test]
+    fn pcl2_setup_ini_with_bom_or_gbk_is_still_read() {
+        let (root, version_dir) = fixture("1.20.1");
+        let setup_ini = version_dir.join("PCL").join("Setup.ini");
+        fs::create_dir_all(setup_ini.parent().unwrap()).unwrap();
+
+        // UTF-8 BOM
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"VersionArgumentIndieV2:True\r\n");
+        fs::write(&setup_ini, &bytes).unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
+
+        // GB18030 注释（不是合法 UTF-8）
+        let mut gbk_bytes = b"; ".to_vec();
+        gbk_bytes.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
+        gbk_bytes.extend_from_slice(b"\r\nVersionArgumentIndie:1\r\n");
+        fs::write(&setup_ini, &gbk_bytes).unwrap();
+        assert_eq!(resolve(&root, "1.20.1", "0", ""), version_dir);
     }
 
     #[test]

@@ -124,8 +124,9 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
     name: string;
     reason: "custom" | "content";
   } | null>(null);
-  // preflight 期间的取消请求，launchGame 在拉起游戏前要检查
-  const cancelRequestedRef = useRef(false);
+  // 每次启动一个递增编号：取消或新启动都会让它失效，后续步骤核对编号
+  // (PR #106 cqw-acq nit)
+  const launchSeqRef = useRef(0);
 
   /** 弹窗等待用户选隔离方式，取消时返回 "cancel"；已有待答弹窗时返回 null 表示拒绝这次启动 */
   const askIsolation = useCallback(
@@ -356,9 +357,16 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
       if (status !== "preparing" && status !== "launching" && status !== "running") {
         return;
       }
-      // 记下这次取消：preflight（解析目录、隔离确认）里进程还没登记，
-      // kill_game_process 拦不住，后面的续体要自己看这个标记 (PR #106 CodeRabbit)
-      cancelRequestedRef.current = true;
+      // preflight（解析目录、隔离确认）里进程还没登记，kill_game_process 拦不住；
+      // 作废当前这次启动，并把等待中的确认框按取消关掉 (PR #106 CodeRabbit)
+      const wasPreflight = status === "preparing" || status === "launching";
+      launchSeqRef.current += 1;
+      if (isolationPromptRef.current) {
+        const resolve = isolationPromptRef.current;
+        isolationPromptRef.current = null;
+        setIsolationPrompt(null);
+        resolve("cancel");
+      }
       try {
         const result = await invoke<string>("kill_game_process");
         const now = Date.now();
@@ -377,8 +385,6 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         setLaunchEndedAt(now);
         setLastExitCode(0);
       } catch (e) {
-        // preflight 期间进程还没登记，kill 必然失败，这是取消的正常路径：
-        // 只写日志，不弹错误框
         const msg = e instanceof Error ? e.message : String(e);
         const failedAt = Date.now();
         setLogs((prev) => [
@@ -390,6 +396,11 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
             message: msg,
           },
         ]);
+        // preflight 期间进程还没登记，kill 失败是取消的正常路径，不弹错误框；
+        // 已经在跑的游戏停不下来时还是要显示错误
+        if (!wasPreflight) {
+          setErrorMessage(msg);
+        }
         // 即使失败也要重置状态
         setStatus("idle");
         setProgress(null);
@@ -428,10 +439,12 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      const launchSeq = ++launchSeqRef.current;
+      const isStale = () => launchSeqRef.current !== launchSeq;
+
       setErrorMessage(null);
       setProgress(null);
       log4jParser.reset(); // 重置日志解析器
-      cancelRequestedRef.current = false;
       const now = Date.now();
       gameFullyStartedRef.current = false;
       setLaunchStartedAt(now);
@@ -475,11 +488,20 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
             loadName: merged.loadName || "",
           }
         );
+        // 解析期间被取消：不要再弹确认框
+        if (isStale()) {
+          addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+          return;
+        }
         if (resolution.needsConfirm) {
           const choice = await askIsolation(
             resolution.name,
             resolution.confirmReason === "custom" ? "custom" : "content"
           );
+          if (isStale()) {
+            addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+            return;
+          }
           if (choice === null) {
             // 开头已经拦过，这里是兜底：不改共享状态
             addLog("warn", t("launch.provider.isolationPromptBusy"));
@@ -497,6 +519,10 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
             name: resolution.name,
             isolated: useIsolation,
           });
+          if (isStale()) {
+            addLog("info", t("launch.provider.launchCancelledBeforeStart"));
+            return;
+          }
           // 通知已挂载的页面重新解析目录，否则截图／世界页会继续读旧目录
           notifyIsolationChanged();
           addLog(
@@ -512,7 +538,7 @@ export function LaunchProvider({ children }: { children: React.ReactNode }) {
 
         // preflight 里用户可能已经取消；此时进程还没登记，取消标记要自己看
         // (PR #106 CodeRabbit)
-        if (cancelRequestedRef.current) {
+        if (isStale()) {
           addLog("info", t("launch.provider.launchCancelledBeforeStart"));
           return;
         }

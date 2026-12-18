@@ -208,9 +208,9 @@ export function useInstancePath(): InstancePathInfo {
   return {
     instanceDir,
     isolation: current?.isolation,
-    // 没选版本时不需要解析，算已完成，页面照旧提示「请先选择实例」；
-    // 解析失败也算结束，避免页面一直转圈 (PR #106 cqw-acq nit 6)
-    resolved: !hasVersion || !!current || !!currentError,
+    // 没选版本或没配游戏目录时不需要解析，算已完成，页面照旧提示未配置；
+    // 解析失败也算结束，避免页面一直转圈 (PR #106 cqw-acq nit 6 / nit 8)
+    resolved: !hasVersion || !config.minecraftPath || !!current || !!currentError,
     resolveError: currentError,
     needsConfirm: current?.needsConfirm ?? false,
     selectedInstance,
